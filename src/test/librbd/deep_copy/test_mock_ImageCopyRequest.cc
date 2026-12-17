@@ -612,6 +612,56 @@ TEST_F(TestMockDeepCopyImageCopyRequest, RestartPartialSync) {
   ASSERT_EQ(0, ctx.wait());
 }
 
+TEST_F(TestMockDeepCopyImageCopyRequest, ResumeFromObjectNumber) {
+  librados::snap_t snap_id_end;
+  ASSERT_EQ(0, create_snap("copy", &snap_id_end));
+
+  librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
+  librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+  MockObjectCopyRequest mock_object_copy_request;
+
+  InSequence seq;
+  MockDiffRequest mock_diff_request;
+  expect_diff_send(mock_diff_request, {}, -EINVAL);
+  expect_get_image_size(mock_src_image_ctx,
+                        3 * (1 << m_src_image_ctx->order));
+  expect_get_image_size(mock_src_image_ctx, 0);
+  expect_object_copy_send(mock_object_copy_request, 0);
+  expect_object_copy_send(mock_object_copy_request, 0);
+
+  // progress reports the last completed object index + 1; resuming from
+  // ObjectNumber{0} means objects 1 and 2 are copied and the handler
+  // observes 2 then 3
+  class Handler : public librbd::deep_copy::NoOpHandler {
+  public:
+    uint64_t m_next = 2;
+
+    int update_progress(uint64_t object_no, uint64_t end_object_no) override {
+      EXPECT_EQ(3ULL, end_object_no);
+      EXPECT_EQ(m_next, object_no);
+      ++m_next;
+      return 0;
+    }
+  } handler;
+
+  C_SaferCond ctx;
+  auto request = new MockImageCopyRequest(&mock_src_image_ctx,
+                                          &mock_dst_image_ctx,
+                                          0, snap_id_end, 0, false,
+                                          librbd::deep_copy::ObjectNumber{0U},
+                                          m_snap_seqs, &handler, &ctx);
+  request->send();
+
+  ASSERT_EQ(m_snap_map, wait_for_snap_map(mock_object_copy_request));
+  ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 1, nullptr, 0));
+  ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 2, nullptr, 0));
+  ASSERT_EQ(0, ctx.wait());
+
+  // object 0 was never requested
+  std::lock_guard locker{mock_object_copy_request.lock};
+  ASSERT_EQ(0u, (uint32_t)mock_object_copy_request.object_contexts.count(0));
+}
+
 TEST_F(TestMockDeepCopyImageCopyRequest, Cancel) {
   std::string max_ops_str;
   ASSERT_EQ(0, _rados.conf_get("rbd_concurrent_management_ops", max_ops_str));
