@@ -122,6 +122,7 @@ private:
   std::map<librados::snap_t, interval_set<uint64_t>> m_dst_data_interval;
   std::map<librados::snap_t, interval_set<uint64_t>> m_dst_zero_interval;
   std::map<librados::snap_t, uint8_t> m_dst_object_state;
+  std::map<librados::snap_t, uint8_t> m_dst_post_object_state;
   std::map<librados::snap_t, bool> m_dst_object_may_exist;
 
   io::AsyncOperation* m_src_async_op = nullptr;
@@ -141,9 +142,9 @@ private:
 
   Context *start_lock_op(ceph::shared_mutex &owner_lock, int* r);
 
-  void compute_read_ops();
+  int compute_read_ops();
   void merge_write_ops();
-  void compute_zero_ops();
+  int compute_zero_ops();
 
   void compute_dst_object_may_exist();
 

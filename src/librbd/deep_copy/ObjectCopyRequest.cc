@@ -127,7 +127,15 @@ void ObjectCopyRequest<I>::handle_list_snaps(int r) {
   ldout(m_cct, 20) << "snapshot_delta=" << m_snapshot_delta << dendl;
 
   compute_dst_object_may_exist();
-  compute_read_ops();
+  int r2 = compute_read_ops();
+  if (r2 < 0) {
+    // -ENOENT would be treated as a missing object by the caller
+    if (r2 == -ENOENT) {
+      r2 = -ESTALE;
+    }
+    finish(r2);
+    return;
+  }
 
   send_read();
 }
@@ -136,8 +144,36 @@ template <typename I>
 void ObjectCopyRequest<I>::send_read() {
   if (m_read_snaps.empty()) {
     // all snapshots have been read
+    if (m_dst_object_number == 0 &&
+        (m_flags & OBJECT_COPY_REQUEST_FLAG_FLATTEN) != 0 &&
+        m_src_image_ctx->encryption_format == nullptr) {
+      static constexpr char RBD_CLONE_MAGIC[] = "RBDL\xba\xbe";
+      constexpr size_t MAGIC_LEN = sizeof(RBD_CLONE_MAGIC) - 1;
+      for (auto& [_, read_op] : m_read_ops) {
+        if (!read_op.image_extent_map.empty() &&
+            read_op.image_extent_map.front().first == 0 &&
+            read_op.out_bl.length() >= MAGIC_LEN) {
+          char magic[MAGIC_LEN];
+          read_op.out_bl.begin().copy(MAGIC_LEN, magic);
+          if (memcmp(magic, RBD_CLONE_MAGIC, MAGIC_LEN) == 0) {
+            lderr(m_cct) << "cannot fold LUKS-formatted clone without "
+                         << "re-encryption" << dendl;
+            finish(-EOPNOTSUPP);
+            return;
+          }
+        }
+      }
+    }
     merge_write_ops();
-    compute_zero_ops();
+    int r2 = compute_zero_ops();
+    if (r2 < 0) {
+      // -ENOENT would be treated as a missing object by the caller
+      if (r2 == -ENOENT) {
+        r2 = -ESTALE;
+      }
+      finish(r2);
+      return;
+    }
 
     send_update_object_map();
     return;
@@ -452,6 +488,12 @@ void ObjectCopyRequest<I>::handle_write_object(int r) {
     return;
   }
 
+  if (!m_dst_post_object_state.empty()) {
+    m_dst_object_state.swap(m_dst_post_object_state);
+    send_update_object_map();
+    return;
+  }
+
   finish(0);
 }
 
@@ -466,7 +508,7 @@ Context *ObjectCopyRequest<I>::start_lock_op(ceph::shared_mutex &owner_lock,
 }
 
 template <typename I>
-void ObjectCopyRequest<I>::compute_read_ops() {
+int ObjectCopyRequest<I>::compute_read_ops() {
   ldout(m_cct, 20) << dendl;
 
   m_src_image_ctx->image_lock.lock_shared();
@@ -474,8 +516,10 @@ void ObjectCopyRequest<I>::compute_read_ops() {
                            m_src_image_ctx->parent != nullptr);
   m_src_image_ctx->image_lock.unlock_shared();
 
+  bool flatten = ((m_flags & OBJECT_COPY_REQUEST_FLAG_FLATTEN) != 0);
   bool only_dne_extents = true;
   interval_set<uint64_t> dne_image_interval;
+  std::map<librados::snap_t, interval_set<uint64_t>> zeroed_intervals;
 
   // compute read ops for any data sections or for any extents that we need to
   // read from our parent
@@ -516,6 +560,12 @@ void ObjectCopyRequest<I>::compute_read_ops() {
         break;
       case io::SPARSE_EXTENT_STATE_ZEROED:
         only_dne_extents = false;
+        if (flatten &&
+            write_read_snap_ids != io::INITIAL_WRITE_READ_SNAP_IDS &&
+            write_read_snap_ids.first > m_src_snap_id_start) {
+          zeroed_intervals[write_read_snap_ids.first].union_insert(
+            image_interval.get_off(), image_interval.get_len());
+        }
         break;
       case io::SPARSE_EXTENT_STATE_DATA:
         ldout(m_cct, 20) << "read op: "
@@ -533,7 +583,6 @@ void ObjectCopyRequest<I>::compute_read_ops() {
     }
   }
 
-  bool flatten = ((m_flags & OBJECT_COPY_REQUEST_FLAG_FLATTEN) != 0);
   if (!dne_image_interval.empty() && (!only_dne_extents || flatten)) {
     auto snap_map_it = m_snap_map.begin();
     ceph_assert(snap_map_it != m_snap_map.end());
@@ -548,6 +597,9 @@ void ObjectCopyRequest<I>::compute_read_ops() {
     if (r < 0) {
       ldout(m_cct, 5) << "failed getting parent overlap for snap_id: "
                       << src_snap_seq << ": " << cpp_strerror(r) << dendl;
+      if (flatten) {
+        return r;
+      }
     } else if (raw_overlap > 0) {
       ldout(m_cct, 20) << "raw_overlap=" << raw_overlap << dendl;
       io::Extents parent_extents;
@@ -566,9 +618,118 @@ void ObjectCopyRequest<I>::compute_read_ops() {
     }
   }
 
+  if (flatten && (m_flags & OBJECT_COPY_REQUEST_FLAG_EXISTS_CLEAN) == 0) {
+    // when source parent overlap drops (e.g. shrink+regrow or source flatten),
+    // sparse-read the dropped range at the target snapshot so existing child
+    // data is preserved and only actual holes are zeroed on the destination
+    std::shared_lock image_locker(m_src_image_ctx->image_lock);
+    uint64_t prev_overlap = 0;
+    auto start_snap = m_src_snap_id_start > 0 ?
+      m_src_snap_id_start : m_snap_map.begin()->first;
+    int r = m_src_image_ctx->get_parent_overlap(start_snap, &prev_overlap);
+    if (r < 0) {
+      lderr(m_cct) << "failed getting parent overlap for snap_id: "
+                   << start_snap << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+    if (m_src_snap_id_start == 0 && !read_from_parent && prev_overlap > 0) {
+      lderr(m_cct) << "cannot flatten snap_id " << start_snap
+                   << " with parent overlap " << prev_overlap
+                   << " without open parent" << dendl;
+      return -EOPNOTSUPP;
+    }
+
+    for (auto& [src_snap_seq, dst_snap_ids] : m_snap_map) {
+      if (src_snap_seq <= m_src_snap_id_start) {
+        continue;
+      }
+      uint64_t snap_overlap = 0;
+      r = m_src_image_ctx->get_parent_overlap(src_snap_seq, &snap_overlap);
+      if (r < 0) {
+        lderr(m_cct) << "failed getting parent overlap for snap_id: "
+                     << src_snap_seq << ": " << cpp_strerror(r) << dendl;
+        return r;
+      }
+      if (prev_overlap > snap_overlap) {
+        auto dst_may_exist_it = m_dst_object_may_exist.find(
+          dst_snap_ids.front());
+        ceph_assert(dst_may_exist_it != m_dst_object_may_exist.end());
+        if (dst_may_exist_it->second) {
+          auto prev_extents = m_image_extents;
+          auto cur_extents = m_image_extents;
+          m_src_image_ctx->prune_parent_extents(prev_extents, m_image_area,
+                                                prev_overlap, true);
+          m_src_image_ctx->prune_parent_extents(cur_extents, m_image_area,
+                                                snap_overlap, true);
+          interval_set<uint64_t> drop_interval;
+          for (auto& [off, len] : prev_extents) {
+            drop_interval.insert(off, len);
+          }
+          interval_set<uint64_t> cur_interval;
+          for (auto& [off, len] : cur_extents) {
+            cur_interval.insert(off, len);
+          }
+          drop_interval.subtract(cur_interval);
+          // the revision may have shrunk below the dropped range; only read up
+          // to its size (reads past it fail in clip_io)
+          interval_set<uint64_t> size_interval;
+          uint64_t snap_size = m_src_image_ctx->get_image_size(src_snap_seq);
+          if (snap_size > 0) {
+            size_interval.insert(0, snap_size);
+          }
+          interval_set<uint64_t> bounded_drop_interval;
+          bounded_drop_interval.intersection_of(drop_interval, size_interval);
+          // the destination does not trim on shrink, so zero the dropped
+          // range past the revision size instead of reading it
+          drop_interval.subtract(bounded_drop_interval);
+          for (auto& [off, len] : drop_interval) {
+            m_dst_zero_interval[src_snap_seq].union_insert(off, len);
+          }
+          drop_interval = std::move(bounded_drop_interval);
+          WriteReadSnapIds write_read_snap_ids{src_snap_seq, src_snap_seq};
+          for (auto& [off, len] : drop_interval) {
+            ldout(m_cct, 20) << "dropped parent overlap read op: "
+                             << "snap_ids=" << write_read_snap_ids << " "
+                             << off << "~" << len << dendl;
+            m_read_ops[write_read_snap_ids].image_interval.union_insert(
+              off, len);
+          }
+        }
+      }
+      auto zero_it = zeroed_intervals.find(src_snap_seq);
+      if (zero_it != zeroed_intervals.end() && snap_overlap > 0) {
+        if (m_src_image_ctx->parent == nullptr) {
+          lderr(m_cct) << "cannot flatten zeroed range at snap_id "
+                       << src_snap_seq << " with parent overlap "
+                       << snap_overlap << " without open parent" << dendl;
+          return -EOPNOTSUPP;
+        }
+        // sparse-read zeroed/removed ranges that still overlap the parent
+        // (e.g. snapshot rollback restoring inherited parent bytes) so parent
+        // data is preserved and only actual whiteouts/holes are zeroed
+        io::Extents zero_extents;
+        for (auto& [off, len] : zero_it->second) {
+          zero_extents.emplace_back(off, len);
+        }
+        m_src_image_ctx->prune_parent_extents(zero_extents, m_image_area,
+                                              snap_overlap, false);
+        WriteReadSnapIds write_read_snap_ids{src_snap_seq, src_snap_seq};
+        for (auto& [off, len] : zero_extents) {
+          ldout(m_cct, 20) << "zeroed within parent overlap read op: "
+                           << "snap_ids=" << write_read_snap_ids << " "
+                           << off << "~" << len << dendl;
+          m_read_ops[write_read_snap_ids].image_interval.union_insert(
+            off, len);
+        }
+      }
+      prev_overlap = snap_overlap;
+    }
+  }
+
   for (auto& [write_read_snap_ids, _] : m_read_ops) {
     m_read_snaps.push_back(write_read_snap_ids);
   }
+  return 0;
 }
 
 template <typename I>
@@ -625,12 +786,26 @@ void ObjectCopyRequest<I>::merge_write_ops() {
 }
 
 template <typename I>
-void ObjectCopyRequest<I>::compute_zero_ops() {
+int ObjectCopyRequest<I>::compute_zero_ops() {
   ldout(m_cct, 20) << dendl;
+
+  const bool flatten = ((m_flags & OBJECT_COPY_REQUEST_FLAG_FLATTEN) != 0);
 
   m_src_image_ctx->image_lock.lock_shared();
   bool hide_parent = (m_src_snap_id_start == 0 &&
                       m_src_image_ctx->parent != nullptr);
+  uint64_t start_overlap = 0;
+  if (flatten && m_src_snap_id_start > 0) {
+    int r = m_src_image_ctx->get_parent_overlap(m_src_snap_id_start,
+                                                &start_overlap);
+    if (r < 0) {
+      m_src_image_ctx->image_lock.unlock_shared();
+      lderr(m_cct) << "failed getting parent overlap for snap_id: "
+                   << m_src_snap_id_start << ": " << cpp_strerror(r)
+                   << dendl;
+      return r;
+    }
+  }
   m_src_image_ctx->image_lock.unlock_shared();
 
   // ensure we have a zeroed interval for each snapshot
@@ -647,6 +822,35 @@ void ObjectCopyRequest<I>::compute_zero_ops() {
       m_snapshot_delta.count({m_src_snap_id_start, m_src_snap_id_start}) == 0);
   bool fast_diff = m_dst_image_ctx->test_features(RBD_FEATURE_FAST_DIFF);
   uint64_t prev_end_size = 0;
+  bool removed_inherited = false;
+
+  if (flatten && m_src_snap_id_start > 0 && start_overlap > 0) {
+    // on an incremental folded sync, an object that overlapped the parent at
+    // m_src_snap_id_start may already exist on the destination with inherited
+    // parent data even if it never existed in the source child; consult the
+    // destination object map when available so untouched sparse parent holes
+    // are not mistakenly marked as existing; objects beyond the destination
+    // HEAD object count (e.g. after a shrink) keep the conservative assumption
+    bool dst_baseline_exists = true;
+    if (m_dst_object_may_exist[CEPH_NOSNAP] &&
+        m_dst_image_ctx->test_features(RBD_FEATURE_OBJECT_MAP)) {
+      std::shared_lock dst_locker{m_dst_image_ctx->image_lock};
+      if (m_dst_image_ctx->object_map != nullptr &&
+          !m_dst_image_ctx->object_map->object_may_exist(
+            m_dst_object_number)) {
+        dst_baseline_exists = false;
+      }
+    }
+    if (dst_baseline_exists) {
+      std::shared_lock image_locker{m_src_image_ctx->image_lock};
+      auto parent_extents = m_image_extents;
+      if (m_src_image_ctx->prune_parent_extents(parent_extents, m_image_area,
+                                                start_overlap, true) > 0) {
+        object_exists = true;
+        prev_end_size = m_dst_image_ctx->layout.object_size;
+      }
+    }
+  }
 
   // compute zero ops from the zeroed intervals
   for (auto &it : m_dst_zero_interval) {
@@ -666,6 +870,9 @@ void ObjectCopyRequest<I>::compute_zero_ops() {
         {io::SPARSE_EXTENT_STATE_ZEROED, m_dst_image_ctx->layout.object_size});
       object_exists = false;
       prev_end_size = 0;
+      if (flatten && m_src_snap_id_start > 0) {
+        removed_inherited = true;
+      }
       continue;
     }
 
@@ -792,11 +999,23 @@ void ObjectCopyRequest<I>::compute_zero_ops() {
 
     uint8_t dst_object_map_state = OBJECT_NONEXISTENT;
     if (object_exists) {
+      removed_inherited = false;
       dst_object_map_state = OBJECT_EXISTS;
       if (fast_diff && m_snapshot_sparse_bufferlist.count(src_snap_seq) == 0) {
         dst_object_map_state = OBJECT_EXISTS_CLEAN;
       }
       m_dst_object_state[src_snap_seq] = dst_object_map_state;
+    } else if (flatten && m_src_snap_id_start > 0 && dst_may_exist_it->second &&
+               (removed_inherited ||
+                m_snapshot_sparse_bufferlist.count(src_snap_seq) != 0)) {
+      // crash-safe removal: mark OBJECT_PENDING before removing the object so
+      // fast-diff never sees a stale OBJECT_EXISTS_CLEAN entry, then clear to
+      // OBJECT_NONEXISTENT after the remove completes; propagate to subsequent
+      // absent snapshots (including HEAD) whose object count covers this object
+      removed_inherited = true;
+      dst_object_map_state = OBJECT_PENDING;
+      m_dst_object_state[src_snap_seq] = OBJECT_PENDING;
+      m_dst_post_object_state[src_snap_seq] = OBJECT_NONEXISTENT;
     }
 
     ldout(m_cct, 20) << "dst_snap_seq=" << dst_snap_seq << ", "
@@ -805,6 +1024,7 @@ void ObjectCopyRequest<I>::compute_zero_ops() {
                      << static_cast<uint32_t>(dst_object_map_state) << dendl;
     prev_end_size = end_size;
   }
+  return 0;
 }
 
 template <typename I>

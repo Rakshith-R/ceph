@@ -804,5 +804,85 @@ TEST_F(TestMockDeepCopyImageCopyRequest, EmptySnapSeqs) {
   ASSERT_EQ(-EINVAL, ctx.wait());
 }
 
+TEST_F(TestMockDeepCopyImageCopyRequest, FastDiffIncrementalFlatten) {
+  librados::snap_t snap_id_start;
+  librados::snap_t snap_id_end;
+  ASSERT_EQ(0, create_snap("snap1", &snap_id_start));
+  ASSERT_EQ(0, create_snap("copy", &snap_id_end));
+
+  librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
+  librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+  MockObjectMap mock_dst_object_map;
+  mock_dst_image_ctx.object_map = &mock_dst_object_map;
+  MockObjectCopyRequest mock_object_copy_request;
+
+  uint64_t obj_size = 1ULL << m_src_image_ctx->order;
+
+  InSequence seq;
+  EXPECT_CALL(mock_src_image_ctx, get_parent_overlap(snap_id_start, _))
+    .WillOnce(::testing::DoAll(::testing::SetArgPointee<1>(2 * obj_size),
+                               Return(0)));
+  EXPECT_CALL(mock_src_image_ctx, get_parent_overlap(snap_id_end, _))
+    .WillOnce(::testing::DoAll(::testing::SetArgPointee<1>(obj_size),
+                               Return(0)));
+
+  MockDiffRequest mock_diff_request;
+  BitVector<2> diff_state;
+  diff_state.resize(4);
+  diff_state[0] = object_map::DIFF_STATE_HOLE;
+  diff_state[1] = object_map::DIFF_STATE_HOLE;
+  diff_state[2] = object_map::DIFF_STATE_HOLE;
+  diff_state[3] = object_map::DIFF_STATE_DATA;
+  expect_diff_send(mock_diff_request, diff_state, 0);
+
+  expect_get_image_size(mock_src_image_ctx, 4 * obj_size);
+  expect_get_image_size(mock_src_image_ctx, 0);
+  expect_get_image_size(mock_src_image_ctx, 0);
+
+  // object 0: still-inherited HOLE present in destination object map ->
+  // promoted to EXISTS_CLEAN to populate destination snapshot object maps
+  EXPECT_CALL(mock_dst_image_ctx, test_features(RBD_FEATURE_OBJECT_MAP))
+    .WillOnce(Return(true));
+  EXPECT_CALL(mock_dst_object_map, object_may_exist(0))
+    .WillOnce(Return(true));
+  // promoted object 0 is also verified present on destination before EXISTS_CLEAN
+  EXPECT_CALL(mock_dst_image_ctx, test_features(RBD_FEATURE_OBJECT_MAP))
+    .WillOnce(Return(true));
+  EXPECT_CALL(mock_dst_object_map, object_may_exist(0))
+    .WillOnce(Return(true));
+  expect_object_copy_send(
+    mock_object_copy_request,
+    OBJECT_COPY_REQUEST_FLAG_FLATTEN | OBJECT_COPY_REQUEST_FLAG_EXISTS_CLEAN);
+
+  // object 1: intersects dropped parent overlap [obj_size, 2 * obj_size) ->
+  // copied without EXISTS_CLEAN so dropped range is reconciled
+  expect_object_copy_send(mock_object_copy_request,
+                          OBJECT_COPY_REQUEST_FLAG_FLATTEN);
+
+  // object 2: beyond parent overlap -> skipped
+  expect_op_work_queue(mock_src_image_ctx);
+
+  // object 3: clean source whiteout (DIFF_STATE_DATA) absent on destination ->
+  // skipped so EXISTS_CLEAN does not re-mark it as existing
+  EXPECT_CALL(mock_dst_image_ctx, test_features(RBD_FEATURE_OBJECT_MAP))
+    .WillOnce(Return(true));
+  EXPECT_CALL(mock_dst_object_map, object_may_exist(3))
+    .WillOnce(Return(false));
+  expect_op_work_queue(mock_src_image_ctx);
+
+  librbd::deep_copy::NoOpHandler no_op;
+  C_SaferCond ctx;
+  auto request = new MockImageCopyRequest(&mock_src_image_ctx,
+                                          &mock_dst_image_ctx,
+                                          snap_id_start, snap_id_end, 0, true,
+                                          boost::none, m_snap_seqs, &no_op,
+                                          &ctx);
+  request->send();
+
+  ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 0, nullptr, 0));
+  ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 1, nullptr, 0));
+  ASSERT_EQ(0, ctx.wait());
+}
+
 } // namespace deep_copy
 } // namespace librbd
