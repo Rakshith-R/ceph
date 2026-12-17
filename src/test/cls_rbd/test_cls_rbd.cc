@@ -1764,6 +1764,40 @@ TEST_P(TestClsRbd, mirror_image) {
   ASSERT_EQ(expected_mirror_image_ids, mirror_image_ids);
 }
 
+TEST_P(TestClsRbd, mirror_image_flags) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  ioctx.remove(RBD_MIRRORING);
+
+  ASSERT_EQ(0, mirror_uuid_set(&ioctx, "mirror-uuid"));
+  ASSERT_EQ(0, mirror_mode_set(&ioctx, cls::rbd::MIRROR_MODE_IMAGE));
+
+  cls::rbd::MirrorImage image1(cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT, "uuid1",
+                               cls::rbd::MIRROR_IMAGE_STATE_ENABLED);
+  image1.flags = cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN;
+  cls::rbd::MirrorImage image2(cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT, "uuid2",
+                               cls::rbd::MIRROR_IMAGE_STATE_ENABLED);
+
+  ASSERT_EQ(0, mirror_image_set(&ioctx, "image_id1", image1));
+  ASSERT_EQ(0, mirror_image_set(&ioctx, "image_id2", image2));
+
+  cls::rbd::MirrorImage read_image;
+  ASSERT_EQ(0, mirror_image_get(&ioctx, "image_id1", &read_image));
+  ASSERT_EQ(read_image, image1);
+  ASSERT_EQ(static_cast<uint32_t>(cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN),
+            read_image.flags);
+
+  ASSERT_EQ(0, mirror_image_get(&ioctx, "image_id2", &read_image));
+  ASSERT_EQ(read_image, image2);
+  ASSERT_EQ(0U, read_image.flags);
+
+  image1.state = cls::rbd::MIRROR_IMAGE_STATE_DISABLING;
+  image2.state = cls::rbd::MIRROR_IMAGE_STATE_DISABLING;
+  ASSERT_EQ(0, mirror_image_set(&ioctx, "image_id1", image1));
+  ASSERT_EQ(0, mirror_image_set(&ioctx, "image_id2", image2));
+  ASSERT_EQ(0, mirror_image_remove(&ioctx, "image_id1"));
+  ASSERT_EQ(0, mirror_image_remove(&ioctx, "image_id2"));
+}
+
 TEST_P(TestClsRbd, mirror_image_status) {
   SKIP_IF_OMAP_NOT_SUPPORTED();
   struct WatchCtx : public librados::WatchCtx2 {
