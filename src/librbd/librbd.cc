@@ -299,6 +299,14 @@ void mirror_image_info_cpp_to_c(const librbd::mirror_image_info_t &cpp_info,
   c_info->primary = cpp_info.primary;
 }
 
+void mirror_image_info2_cpp_to_c(const librbd::mirror_image_info2_t &cpp_info,
+                                 rbd_mirror_image_info2_t *c_info) {
+  c_info->global_id = strdup(cpp_info.global_id.c_str());
+  c_info->state = cpp_info.state;
+  c_info->primary = cpp_info.primary;
+  c_info->flags = cpp_info.flags;
+}
+
 int get_local_mirror_image_site_status(
     const librbd::mirror_image_global_status_t& status,
     librbd::mirror_image_site_status_t* local_status) {
@@ -3068,6 +3076,11 @@ namespace librbd {
     return librbd::api::Mirror<>::image_enable(ictx, mode, false);
   }
 
+  int Image::mirror_image_enable3(mirror_image_mode_t mode, uint64_t flags) {
+    ImageCtx *ictx = (ImageCtx *)ctx;
+    return librbd::api::Mirror<>::image_enable(ictx, mode, flags, false);
+  }
+
   int Image::mirror_image_disable(bool force) {
     ImageCtx *ictx = (ImageCtx *)ctx;
     return librbd::api::Mirror<>::image_disable(ictx, force);
@@ -3107,6 +3120,17 @@ namespace librbd {
     ImageCtx *ictx = (ImageCtx *)ctx;
 
     if (sizeof(mirror_image_info_t) != info_size) {
+      return -ERANGE;
+    }
+
+    return librbd::api::Mirror<>::image_get_info(ictx, mirror_image_info);
+  }
+
+  int Image::mirror_image_get_info2(mirror_image_info2_t *mirror_image_info,
+                                    size_t info_size) {
+    ImageCtx *ictx = (ImageCtx *)ctx;
+
+    if (sizeof(mirror_image_info2_t) != info_size) {
       return -ERANGE;
     }
 
@@ -6764,6 +6788,14 @@ extern "C" int rbd_mirror_image_enable2(rbd_image_t image,
   return librbd::api::Mirror<>::image_enable(ictx, mode, false);
 }
 
+extern "C" int rbd_mirror_image_enable3(rbd_image_t image,
+                                        rbd_mirror_image_mode_t mode,
+                                        uint64_t flags)
+{
+  librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
+  return librbd::api::Mirror<>::image_enable(ictx, mode, flags, false);
+}
+
 extern "C" int rbd_mirror_image_disable(rbd_image_t image, bool force)
 {
   librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
@@ -6826,6 +6858,32 @@ extern "C" int rbd_mirror_image_get_info(rbd_image_t image,
 
 extern "C" void rbd_mirror_image_get_info_cleanup(
     rbd_mirror_image_info_t *mirror_image_info)
+{
+  free(mirror_image_info->global_id);
+}
+
+extern "C" int rbd_mirror_image_get_info2(rbd_image_t image,
+                                          rbd_mirror_image_info2_t *mirror_image_info2,
+                                          size_t info_size)
+{
+  librbd::ImageCtx *ictx = (librbd::ImageCtx *)image;
+
+  if (sizeof(rbd_mirror_image_info2_t) != info_size) {
+    return -ERANGE;
+  }
+
+  librbd::mirror_image_info2_t cpp_mirror_image;
+  int r = librbd::api::Mirror<>::image_get_info(ictx, &cpp_mirror_image);
+  if (r < 0) {
+    return r;
+  }
+
+  mirror_image_info2_cpp_to_c(cpp_mirror_image, mirror_image_info2);
+  return 0;
+}
+
+extern "C" void rbd_mirror_image_get_info2_cleanup(
+    rbd_mirror_image_info2_t *mirror_image_info)
 {
   free(mirror_image_info->global_id);
 }

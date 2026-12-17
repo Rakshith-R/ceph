@@ -115,12 +115,20 @@ namespace librbd {
 
   typedef rbd_mirror_image_mode_t mirror_image_mode_t;
   typedef rbd_mirror_image_state_t mirror_image_state_t;
+  typedef rbd_mirror_image_enable_flag_t mirror_image_enable_flag_t;
 
   typedef struct {
     std::string global_id;
     mirror_image_state_t state;
     bool primary;
   } mirror_image_info_t;
+
+  typedef struct {
+    std::string global_id;
+    mirror_image_state_t state;
+    bool primary;
+    uint64_t flags;
+  } mirror_image_info2_t;
 
   typedef rbd_mirror_image_status_state_t mirror_image_status_state_t;
 
@@ -863,6 +871,7 @@ public:
   // RBD image mirroring support functions
   int mirror_image_enable() CEPH_RBD_DEPRECATED;
   int mirror_image_enable2(mirror_image_mode_t mode);
+  int mirror_image_enable3(mirror_image_mode_t mode, uint64_t flags);
   int mirror_image_disable(bool force);
   int mirror_image_promote(bool force);
   int mirror_image_demote();
@@ -871,6 +880,8 @@ public:
   int mirror_image_create_snapshot2(uint32_t flags, uint64_t *snap_id);
   int mirror_image_get_info(mirror_image_info_t *mirror_image_info,
                             size_t info_size);
+  int mirror_image_get_info2(mirror_image_info2_t *mirror_image_info,
+                             size_t info_size);
   int mirror_image_get_mode(mirror_image_mode_t *mode);
   int mirror_image_get_global_status(
       mirror_image_global_status_t *mirror_image_global_status,

@@ -188,6 +188,10 @@ typedef enum {
 } rbd_mirror_image_mode_t;
 
 typedef enum {
+  RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN = 1 << 0,
+} rbd_mirror_image_enable_flag_t;
+
+typedef enum {
   RBD_MIRROR_IMAGE_DISABLING = 0,
   RBD_MIRROR_IMAGE_ENABLED = 1,
   RBD_MIRROR_IMAGE_DISABLED = 2,
@@ -199,6 +203,13 @@ typedef struct {
   rbd_mirror_image_state_t state;
   bool primary;
 } rbd_mirror_image_info_t;
+
+typedef struct {
+  char *global_id;
+  rbd_mirror_image_state_t state;
+  bool primary;
+  uint64_t flags;
+} rbd_mirror_image_info2_t;
 
 typedef enum {
   MIRROR_IMAGE_STATUS_STATE_UNKNOWN         = 0,
@@ -1388,6 +1399,9 @@ CEPH_RBD_API int rbd_metadata_list(rbd_image_t image, const char *start, uint64_
 CEPH_RBD_API int rbd_mirror_image_enable(rbd_image_t image) CEPH_RBD_DEPRECATED;
 CEPH_RBD_API int rbd_mirror_image_enable2(rbd_image_t image,
                                           rbd_mirror_image_mode_t mode);
+CEPH_RBD_API int rbd_mirror_image_enable3(rbd_image_t image,
+                                          rbd_mirror_image_mode_t mode,
+                                          uint64_t flags);
 CEPH_RBD_API int rbd_mirror_image_disable(rbd_image_t image, bool force);
 CEPH_RBD_API int rbd_mirror_image_promote(rbd_image_t image, bool force);
 CEPH_RBD_API int rbd_mirror_image_demote(rbd_image_t image);
@@ -1402,6 +1416,10 @@ CEPH_RBD_API int rbd_mirror_image_get_info(rbd_image_t image,
                                            size_t info_size);
 CEPH_RBD_API void rbd_mirror_image_get_info_cleanup(
     rbd_mirror_image_info_t *mirror_image_info);
+CEPH_RBD_API int rbd_mirror_image_get_info2(rbd_image_t image,
+    rbd_mirror_image_info2_t *mirror_image_info, size_t info_size);
+CEPH_RBD_API void rbd_mirror_image_get_info2_cleanup(
+    rbd_mirror_image_info2_t *mirror_image_info);
 CEPH_RBD_API int rbd_mirror_image_get_mode(rbd_image_t image,
                                            rbd_mirror_image_mode_t *mode);
 

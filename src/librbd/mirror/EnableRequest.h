@@ -27,20 +27,21 @@ public:
   static EnableRequest *create(ImageCtxT *image_ctx,
                                cls::rbd::MirrorImageMode mode,
                                const std::string &non_primary_global_image_id,
-                               bool image_clean, Context *on_finish) {
+                               bool image_clean, Context *on_finish,
+                               uint32_t flags = 0) {
     return new EnableRequest(image_ctx->md_ctx, image_ctx->id, image_ctx, mode,
                              non_primary_global_image_id, image_clean,
-                             image_ctx->op_work_queue, on_finish);
+                             image_ctx->op_work_queue, on_finish, flags);
   }
   static EnableRequest *create(librados::IoCtx &io_ctx,
                                const std::string &image_id,
                                cls::rbd::MirrorImageMode mode,
                                const std::string &non_primary_global_image_id,
                                bool image_clean, asio::ContextWQ *op_work_queue,
-                               Context *on_finish) {
+                               Context *on_finish, uint32_t flags = 0) {
     return new EnableRequest(io_ctx, image_id, nullptr, mode,
                              non_primary_global_image_id, image_clean,
-                             op_work_queue, on_finish);
+                             op_work_queue, on_finish, flags);
   }
 
   void send();
@@ -82,12 +83,13 @@ private:
                 ImageCtxT* image_ctx, cls::rbd::MirrorImageMode mode,
                 const std::string &non_primary_global_image_id,
                 bool image_clean, asio::ContextWQ *op_work_queue,
-                Context *on_finish);
+                Context *on_finish, uint32_t flags);
 
   librados::IoCtx &m_io_ctx;
   std::string m_image_id;
   ImageCtxT* m_image_ctx;
   cls::rbd::MirrorImageMode m_mode;
+  uint32_t m_flags = 0;
   std::string m_non_primary_global_image_id;
   bool m_image_clean;
   asio::ContextWQ *m_op_work_queue;

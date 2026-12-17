@@ -87,6 +87,9 @@ struct Mirror {
 
   static int image_enable(ImageCtxT *ictx, mirror_image_mode_t mode,
                           bool relax_same_pool_parent_check);
+  static int image_enable(ImageCtxT *ictx, mirror_image_mode_t mode,
+                          uint64_t flags,
+                          bool relax_same_pool_parent_check);
   static int image_disable(ImageCtxT *ictx, bool force);
   static int image_promote(ImageCtxT *ictx, bool force);
   static void image_promote(ImageCtxT *ictx, bool force, Context *on_finish);
@@ -97,6 +100,11 @@ struct Mirror {
                             mirror_image_info_t *mirror_image_info);
   static void image_get_info(ImageCtxT *ictx,
                              mirror_image_info_t *mirror_image_info,
+                             Context *on_finish);
+  static int image_get_info(ImageCtxT *ictx,
+                            mirror_image_info2_t *mirror_image_info);
+  static void image_get_info(ImageCtxT *ictx,
+                             mirror_image_info2_t *mirror_image_info,
                              Context *on_finish);
   static int image_get_info(librados::IoCtx& io_ctx,
                             asio::ContextWQ *op_work_queue,

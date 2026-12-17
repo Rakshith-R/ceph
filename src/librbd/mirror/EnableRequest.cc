@@ -30,9 +30,10 @@ EnableRequest<I>::EnableRequest(librados::IoCtx &io_ctx,
                                 const std::string &non_primary_global_image_id,
                                 bool image_clean,
                                 asio::ContextWQ *op_work_queue,
-                                Context *on_finish)
+                                Context *on_finish, uint32_t flags)
   : m_io_ctx(io_ctx), m_image_id(image_id), m_image_ctx(image_ctx),
-    m_mode(mode), m_non_primary_global_image_id(non_primary_global_image_id),
+    m_mode(mode), m_flags(flags),
+    m_non_primary_global_image_id(non_primary_global_image_id),
     m_image_clean(image_clean), m_op_work_queue(op_work_queue),
     m_on_finish(on_finish),
     m_cct(reinterpret_cast<CephContext*>(io_ctx.cct())) {
@@ -74,6 +75,14 @@ void EnableRequest<I>::handle_get_mirror_image(int r) {
       finish(-EINVAL);
       return;
     } else if (m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_ENABLED) {
+      if (m_flags != 0 && m_flags != m_mirror_image.flags) {
+        lderr(m_cct) << "mirror image policy change requested on an "
+                     << "already-enabled image; disable and re-enable "
+                     << "mirroring to change the policy" << dendl;
+        finish(-EINVAL);
+        return;
+      }
+      // keep the stored policy; a no-flag request is a plain retry
       ldout(m_cct, 10) << "mirroring is already enabled" << dendl;
       finish(0);
       return;
@@ -81,10 +90,17 @@ void EnableRequest<I>::handle_get_mirror_image(int r) {
         m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_CREATING &&
         m_mirror_image.global_image_id == m_non_primary_global_image_id) {
       // special case where rbd-mirror injects a quasi-enabled mirror image
-      // entry to record the local image id prior to creating the image
+      // entry to record the local image id prior to creating the image;
+      // preserve the flags recorded on the in-progress entry
       ceph_assert(!m_mirror_image.global_image_id.empty());
-      ldout(m_cct, 10) << "enabling mirroring on in-progress image replication"
-                       << dendl;
+      if (m_flags != 0 && m_flags != m_mirror_image.flags) {
+        lderr(m_cct) << "conflicting mirror image policy requested on an "
+                     << "in-progress image replication" << dendl;
+        finish(-EINVAL);
+        return;
+      }
+      ldout(m_cct, 10) << "enabling mirroring on in-progress image "
+                       << "replication" << dendl;
     } else if (
 	m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_DISABLING) {
       lderr(m_cct) << "currently disabling" << dendl;
@@ -97,6 +113,7 @@ void EnableRequest<I>::handle_get_mirror_image(int r) {
     }
   } else if (r == -ENOENT) {
     m_mirror_image.mode = m_mode;
+    m_mirror_image.flags = m_flags;
     if (m_non_primary_global_image_id.empty()) {
       uuid_d uuid_gen;
       uuid_gen.generate_random();
