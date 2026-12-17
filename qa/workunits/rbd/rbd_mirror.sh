@@ -899,6 +899,99 @@ start_mirrors ${CLUSTER2}
 wait_for_image_in_omap ${CLUSTER1} ${POOL}
 wait_for_image_in_omap ${CLUSTER2} ${POOL}
 
+if [ "${RBD_MIRROR_MODE}" = "snapshot" ] && [ -n "${RBD_MIRROR_FLATTEN}" ]; then
+  testlog "TEST: folded clone mirroring (snapshot --flatten)"
+  flatten_parent=test_flatten_parent
+  flatten_snap=flatten_snap
+  flatten_clone=test_flatten_clone
+  create_image ${CLUSTER2} ${PARENT_POOL} ${flatten_parent} 16 --order 22
+  # write deterministic nonzero bytes across objects 0, 1, and 2 (12 MiB) on parent
+  rbd --cluster ${CLUSTER2} bench ${PARENT_POOL}/${flatten_parent} \
+      --io-type write --io-size 4194304 --io-threads 1 --io-total 12582912 \
+      --io-pattern seq --pattern-byte 90
+  create_snapshot ${CLUSTER2} ${PARENT_POOL} ${flatten_parent} ${flatten_snap}
+  protect_snapshot ${CLUSTER2} ${PARENT_POOL} ${flatten_parent} ${flatten_snap}
+  clone_image ${CLUSTER2} ${PARENT_POOL} ${flatten_parent} ${flatten_snap} ${POOL} ${flatten_clone}
+  # write only object 0 on the clone so objects 1 and 2 remain untouched
+  # parent-only objects
+  rbd --cluster ${CLUSTER2} bench ${POOL}/${flatten_clone} \
+      --io-type write --io-size 4096 --io-threads 1 --io-total 4096 \
+      --io-pattern seq --pattern-byte 165
+  # the parent is not mirrored; folded mirroring must not require it
+  rbd --cluster ${CLUSTER2} mirror image enable ${POOL}/${flatten_clone} snapshot --flatten
+  wait_for_image_replay_started ${CLUSTER1} ${POOL} ${flatten_clone}
+  wait_for_replay_complete ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  wait_for_replaying_status_in_pool_dir ${CLUSTER1} ${POOL} ${flatten_clone}
+  compare_images ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  # verify child-owned object 0 and untouched inherited objects 1 and 2 at dest
+  flatten_export=${TEMPDIR}/$(mkfname ${CLUSTER1}-${POOL}-${flatten_clone}.export)
+  rm -f ${flatten_export}
+  rbd --cluster ${CLUSTER1} export ${POOL}/${flatten_clone} ${flatten_export}
+  dd if=${flatten_export} bs=4096 count=1 status=none | \
+      cmp - <(dd if=/dev/zero bs=4096 count=1 status=none | tr '\0' '\245')
+  dd if=${flatten_export} bs=4096 skip=1024 count=1 status=none | \
+      cmp - <(dd if=/dev/zero bs=4096 count=1 status=none | tr '\0' '\132')
+  dd if=${flatten_export} bs=4096 skip=2048 count=1 status=none | \
+      cmp - <(dd if=/dev/zero bs=4096 count=1 status=none | tr '\0' '\132')
+  rm -f ${flatten_export}
+  # incremental user snapshot while objects 1 and 2 are still inherited
+  create_snapshot ${CLUSTER2} ${POOL} ${flatten_clone} user_snap1
+  mirror_image_snapshot ${CLUSTER2} ${POOL} ${flatten_clone}
+  wait_for_replay_complete ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  compare_image_snapshots ${POOL} ${flatten_clone}
+  # overwrite inherited object 0..1 then rollback to user_snap1: destination
+  # must restore inherited parent bytes (0x5a) in object 1 rather than zeros
+  rbd --cluster ${CLUSTER2} bench ${POOL}/${flatten_clone} \
+      --io-type write --io-size 4194304 --io-threads 1 --io-total 8388608 \
+      --io-pattern seq --pattern-byte 51
+  mirror_image_snapshot ${CLUSTER2} ${POOL} ${flatten_clone}
+  wait_for_replay_complete ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  rbd --cluster ${CLUSTER2} snap rollback ${POOL}/${flatten_clone}@user_snap1
+  mirror_image_snapshot ${CLUSTER2} ${POOL} ${flatten_clone}
+  wait_for_replay_complete ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  compare_images ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  rbd --cluster ${CLUSTER1} export ${POOL}/${flatten_clone} ${flatten_export}
+  dd if=${flatten_export} bs=4096 skip=1024 count=1 status=none | \
+      cmp - <(dd if=/dev/zero bs=4096 count=1 status=none | tr '\0' '\132')
+  rm -f ${flatten_export}
+  # shrink + regrow drops parent overlap on object 2 ([8M, 12M))
+  rbd --cluster ${CLUSTER2} resize --allow-shrink --size 8 ${POOL}/${flatten_clone}
+  rbd --cluster ${CLUSTER2} resize --size 16 ${POOL}/${flatten_clone}
+  mirror_image_snapshot ${CLUSTER2} ${POOL} ${flatten_clone}
+  wait_for_replay_complete ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  compare_images ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  rbd --cluster ${CLUSTER1} export ${POOL}/${flatten_clone} ${flatten_export}
+  dd if=${flatten_export} bs=4096 skip=2048 count=1 status=none | \
+      cmp - <(dd if=/dev/zero bs=4096 count=1 status=none)
+  rm -f ${flatten_export}
+  # verify fast-diff / diff reports the removed inherited object 2 as zero
+  rbd --cluster ${CLUSTER1} diff --from-snap user_snap1 --whole-object \
+      ${POOL}/${flatten_clone} | grep -Eq "^8388608[[:space:]]+4194304[[:space:]]+zero"
+  # create a user snapshot with parent overlap then flatten HEAD before
+  # taking the next mirror snapshot (simulates source flattening while replay
+  # is behind, leaving a pending snapshot with overlap and a parentless HEAD)
+  create_snapshot ${CLUSTER2} ${POOL} ${flatten_clone} user_snap2
+  rbd --cluster ${CLUSTER2} flatten ${POOL}/${flatten_clone}
+  mirror_image_snapshot ${CLUSTER2} ${POOL} ${flatten_clone}
+  wait_for_replay_complete ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  compare_images ${CLUSTER1} ${CLUSTER2} ${POOL} ${POOL} ${flatten_clone}
+  compare_image_snapshots ${POOL} ${flatten_clone}
+  rbd --cluster ${CLUSTER1} export ${POOL}/${flatten_clone} ${flatten_export}
+  dd if=${flatten_export} bs=4096 count=1 status=none | \
+      cmp - <(dd if=/dev/zero bs=4096 count=1 status=none | tr '\0' '\245')
+  dd if=${flatten_export} bs=4096 skip=1024 count=1 status=none | \
+      cmp - <(dd if=/dev/zero bs=4096 count=1 status=none | tr '\0' '\132')
+  rm -f ${flatten_export}
+  # the destination image must not record a parent
+  if rbd --cluster ${CLUSTER1} info ${POOL}/${flatten_clone} | grep -q "parent:"; then
+    echo "flattened destination still records a parent"
+    exit 1
+  fi
+  rbd --cluster ${CLUSTER2} snap rm ${POOL}/${flatten_clone}@user_snap1
+  rbd --cluster ${CLUSTER2} snap rm ${POOL}/${flatten_clone}@user_snap2
+  remove_image_retry ${CLUSTER2} ${POOL} ${flatten_clone}
+fi
+
 if [ -z "${RBD_MIRROR_USE_RBD_MIRROR}" ]; then
   # teuthology will trash the daemon
   testlog "TEST: no blocklists"
