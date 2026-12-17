@@ -338,19 +338,47 @@ public:
                                          const std::string &local_image_name,
 					 const std::string &local_image_id,
                                          librbd::MockTestImageCtx &mock_remote_image_ctx,
-                                         Context *on_finish) {
+                                         Context *on_finish,
+                                         bool flatten = false) {
     return new MockCreateImageRequest(mock_threads, m_local_io_ctx,
                                       global_image_id, remote_mirror_uuid,
                                       local_image_name, local_image_id,
                                       &mock_remote_image_ctx,
                                       &m_pool_meta_cache,
                                       cls::rbd::MIRROR_IMAGE_MODE_JOURNAL,
-                                      on_finish);
+                                      on_finish, flatten);
   }
 
   PoolMetaCache m_pool_meta_cache{g_ceph_context};
   librbd::ImageCtx *m_remote_image_ctx;
 };
+
+TEST_F(TestMockImageReplayerCreateImageRequest, FlattenCloneCreatesStandalone) {
+  std::string clone_image_name = get_temp_image_name();
+  ASSERT_EQ(0, clone_image(m_remote_image_ctx, "snap", clone_image_name));
+
+  librbd::ImageCtx *remote_clone_image_ctx;
+  ASSERT_EQ(0, open_image(m_remote_io_ctx, clone_image_name,
+               &remote_clone_image_ctx));
+
+  librbd::MockTestImageCtx mock_remote_clone_image_ctx(*remote_clone_image_ctx);
+  MockCreateRequest mock_create_request;
+
+  InSequence seq;
+  // flatten creates a standalone image: the clone is never validated,
+  // the parent is never opened and no clone is issued
+  expect_create_image(mock_create_request, m_local_io_ctx, 0);
+
+  C_SaferCond ctx;
+  MockThreads mock_threads(m_threads);
+  MockCreateImageRequest *request = create_request(&mock_threads, "global uuid",
+                                                   "remote uuid", "image name",
+                                                   "101241a7c4c9",
+                                                   mock_remote_clone_image_ctx,
+                                                   &ctx, true);
+  request->send();
+  ASSERT_EQ(0, ctx.wait());
+}
 
 TEST_F(TestMockImageReplayerCreateImageRequest, Create) {
   librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);

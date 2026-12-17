@@ -125,6 +125,7 @@ struct StateBuilder<librbd::MockTestImageCtx> {
   std::string remote_image_id;
   std::string remote_mirror_uuid;
   librbd::mirror::PromotionState remote_promotion_state;
+  uint32_t remote_mirror_flags = 0;
 
   virtual ~StateBuilder() {}
 

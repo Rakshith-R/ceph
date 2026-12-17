@@ -216,6 +216,7 @@ struct StateBuilder<librbd::MockTestImageCtx> {
   std::string local_image_id;
   std::string remote_mirror_uuid;
   std::string remote_image_id;
+  std::string replay_error_description;
 
   static StateBuilder* create(const std::string&) {
     ceph_assert(s_instance != nullptr);

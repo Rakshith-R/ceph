@@ -36,12 +36,12 @@ public:
       ImageCtxT *remote_image_ctx,
       PoolMetaCache* pool_meta_cache,
       cls::rbd::MirrorImageMode mirror_image_mode,
-      Context *on_finish) {
+      Context *on_finish, bool flatten = false) {
     return new CreateImageRequest(threads, local_io_ctx, global_image_id,
                                   remote_mirror_uuid, local_image_name,
                                   local_image_id, remote_image_ctx,
                                   pool_meta_cache, mirror_image_mode,
-                                  on_finish);
+                                  on_finish, flatten);
   }
 
   CreateImageRequest(
@@ -53,7 +53,7 @@ public:
       ImageCtxT *remote_image_ctx,
       PoolMetaCache* pool_meta_cache,
       cls::rbd::MirrorImageMode mirror_image_mode,
-      Context *on_finish);
+      Context *on_finish, bool flatten = false);
 
   void send();
 
@@ -94,6 +94,7 @@ private:
   ImageCtxT *m_remote_image_ctx;
   PoolMetaCache* m_pool_meta_cache;
   cls::rbd::MirrorImageMode m_mirror_image_mode;
+  bool m_flatten = false;
   Context *m_on_finish;
 
   librados::IoCtx m_remote_parent_io_ctx;

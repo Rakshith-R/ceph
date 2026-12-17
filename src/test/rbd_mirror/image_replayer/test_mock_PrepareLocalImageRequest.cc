@@ -124,6 +124,7 @@ struct StateBuilder<librbd::MockTestImageCtx> {
 
   std::string local_image_id;
   librbd::mirror::PromotionState local_promotion_state;
+  uint32_t local_mirror_flags = 0;
 };
 
 GetMirrorImageIdRequest<librbd::MockTestImageCtx>* GetMirrorImageIdRequest<librbd::MockTestImageCtx>::s_instance = nullptr;

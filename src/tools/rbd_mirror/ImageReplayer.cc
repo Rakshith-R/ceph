@@ -380,8 +380,10 @@ void ImageReplayer<I>::bootstrap() {
 template <typename I>
 void ImageReplayer<I>::handle_bootstrap(int r) {
   dout(10) << "r=" << r << dendl;
+  std::string bootstrap_error_description;
   {
     std::lock_guard locker{m_lock};
+    bootstrap_error_description = m_bootstrap_request->get_error_description();
     m_bootstrap_request->put();
     m_bootstrap_request = nullptr;
   }
@@ -414,7 +416,8 @@ void ImageReplayer<I>::handle_bootstrap(int r) {
     on_start_fail(r, "image in transient state, try again");
     return;
   } else if (r < 0) {
-    on_start_fail(r, "error bootstrapping replay");
+    on_start_fail(r, bootstrap_error_description.empty() ?
+                  "error bootstrapping replay" : bootstrap_error_description);
     return;
   } else if (m_resync_requested) {
     on_start_fail(0, "resync requested");

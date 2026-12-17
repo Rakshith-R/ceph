@@ -19,6 +19,7 @@
 namespace librbd {
 
 struct ImageCtx;
+namespace image { template <typename I> class RefreshParentRequest; }
 namespace snapshot { template <typename I> class Replay; }
 
 } // namespace librbd
@@ -240,6 +241,7 @@ private:
 
   librbd::mirror::snapshot::ImageState m_image_state;
   DeepCopyHandler* m_deep_copy_handler = nullptr;
+  librbd::image::RefreshParentRequest<ImageCtxT>* m_refresh_parent = nullptr;
 
   TimeRollingMean m_bytes_per_second;
   uint64_t m_last_snapshot_sync_seconds = 0;
@@ -262,6 +264,7 @@ private:
   PerfCounters *m_perf_counters = nullptr;
 
   bool is_remote_primary();
+  bool is_flatten_requested() const;
 
   void load_local_image_meta();
   void handle_load_local_image_meta(int r);
@@ -294,6 +297,8 @@ private:
   void handle_update_mirror_image_state(int r);
 
   void request_sync();
+  void handle_open_remote_parent(int r);
+  void handle_finalize_remote_parent(int r);
   void handle_request_sync(int r);
 
   void copy_image();

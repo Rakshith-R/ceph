@@ -141,6 +141,10 @@ struct BootstrapRequest<librbd::MockTestImageCtx> {
     return "local image name";
   }
 
+  std::string get_error_description() const {
+    return "";
+  }
+
   inline bool is_syncing() const {
     return false;
   }

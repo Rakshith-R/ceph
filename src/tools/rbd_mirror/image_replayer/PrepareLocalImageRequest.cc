@@ -148,6 +148,7 @@ void PrepareLocalImageRequest<I>::handle_get_mirror_info(int r) {
   case cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT:
     // snapshot-based local image exists
     *m_state_builder = snapshot::StateBuilder<I>::create(m_global_image_id);
+    (*m_state_builder)->local_mirror_flags = m_mirror_image.flags;
     break;
   default:
     derr << "unsupported mirror image mode " << m_mirror_image.mode << " "

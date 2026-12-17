@@ -48,18 +48,26 @@ CreateImageRequest<I>::CreateImageRequest(
     I *remote_image_ctx,
     PoolMetaCache* pool_meta_cache,
     cls::rbd::MirrorImageMode mirror_image_mode,
-    Context *on_finish)
+    Context *on_finish, bool flatten)
   : m_threads(threads), m_local_io_ctx(local_io_ctx),
     m_global_image_id(global_image_id),
     m_remote_mirror_uuid(remote_mirror_uuid),
     m_local_image_name(local_image_name), m_local_image_id(local_image_id),
     m_remote_image_ctx(remote_image_ctx),
     m_pool_meta_cache(pool_meta_cache),
-    m_mirror_image_mode(mirror_image_mode), m_on_finish(on_finish) {
+    m_mirror_image_mode(mirror_image_mode), m_flatten(flatten),
+    m_on_finish(on_finish) {
 }
 
 template <typename I>
 void CreateImageRequest<I>::send() {
+  // a folded destination is created as a standalone image: never
+  // discover, validate, clone or require a local parent
+  if (m_flatten) {
+    create_image();
+    return;
+  }
+
   int r = validate_parent();
   if (r < 0) {
     error(r);
@@ -436,7 +444,7 @@ void CreateImageRequest<I>::populate_image_options(
     image_options->set(RBD_IMAGE_OPTION_DATA_POOL, data_pool);
   }
 
-  if (m_remote_parent_spec.pool_id != -1) {
+  if (!m_flatten && m_remote_parent_spec.pool_id != -1) {
     uint64_t clone_format = 1;
     if (m_remote_image_ctx->test_op_features(
             RBD_OPERATION_FEATURE_CLONE_CHILD)) {
