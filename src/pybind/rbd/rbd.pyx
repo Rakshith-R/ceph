@@ -106,6 +106,8 @@ RBD_MIRROR_PEER_DIRECTION_RX_TX = _RBD_MIRROR_PEER_DIRECTION_RX_TX
 RBD_MIRROR_IMAGE_MODE_JOURNAL = _RBD_MIRROR_IMAGE_MODE_JOURNAL
 RBD_MIRROR_IMAGE_MODE_SNAPSHOT = _RBD_MIRROR_IMAGE_MODE_SNAPSHOT
 
+RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN = _RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN
+
 RBD_MIRROR_IMAGE_DISABLING = _RBD_MIRROR_IMAGE_DISABLING
 RBD_MIRROR_IMAGE_ENABLED = _RBD_MIRROR_IMAGE_ENABLED
 RBD_MIRROR_IMAGE_DISABLED = _RBD_MIRROR_IMAGE_DISABLED
@@ -4598,13 +4600,22 @@ written." % (self.name, ret, length))
             raise make_ex(ret, 'error unlocking image')
 
     @requires_not_closed
-    def mirror_image_enable(self, mode=RBD_MIRROR_IMAGE_MODE_JOURNAL):
+    def mirror_image_enable(self, mode=RBD_MIRROR_IMAGE_MODE_JOURNAL,
+                            flags=0):
         """
         Enable mirroring for the image.
+
+        :param mode: mirror mode (``RBD_MIRROR_IMAGE_MODE_JOURNAL`` or
+                     ``RBD_MIRROR_IMAGE_MODE_SNAPSHOT``)
+        :type mode: int
+        :param flags: enable flags (``RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN``,
+                      snapshot mode only)
+        :type flags: int
         """
         cdef rbd_mirror_image_mode_t c_mode = mode
+        cdef uint64_t c_flags = flags
         with nogil:
-            ret = rbd_mirror_image_enable2(self.image, c_mode)
+            ret = rbd_mirror_image_enable3(self.image, c_mode, c_flags)
         if ret < 0:
             raise make_ex(ret, 'error enabling mirroring for image %s' % self.name)
 
@@ -4748,6 +4759,35 @@ written." % (self.name, ret, length))
             'primary'   : c_info.primary,
             }
         rbd_mirror_image_get_info_cleanup(&c_info)
+        return info
+
+    @requires_not_closed
+    def mirror_image_get_info2(self):
+        """
+        Get extended mirror info (including policy flags) for the image.
+
+        :returns: dict - contains the following keys:
+
+            * ``global_id`` (str) - image global id
+
+            * ``state`` (int) - mirror state
+
+            * ``primary`` (bool) - is image primary
+
+            * ``flags`` (int) - enable flags (``RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN``)
+        """
+        cdef rbd_mirror_image_info2_t c_info
+        with nogil:
+            ret = rbd_mirror_image_get_info2(self.image, &c_info, sizeof(c_info))
+        if ret != 0:
+            raise make_ex(ret, 'error getting mirror info for image %s' % self.name)
+        info = {
+            'global_id' : decode_cstr(c_info.global_id),
+            'state'     : int(c_info.state),
+            'primary'   : c_info.primary,
+            'flags'     : c_info.flags,
+            }
+        rbd_mirror_image_get_info2_cleanup(&c_info)
         return info
 
     @requires_not_closed

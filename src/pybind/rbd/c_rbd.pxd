@@ -167,10 +167,19 @@ cdef extern from "rbd/librbd.h" nogil:
         _RBD_MIRROR_IMAGE_DISABLED "RBD_MIRROR_IMAGE_DISABLED"
         _RBD_MIRROR_IMAGE_CREATING "RBD_MIRROR_IMAGE_CREATING"
 
+    ctypedef enum rbd_mirror_image_enable_flag_t:
+        _RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN "RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN"
+
     ctypedef struct rbd_mirror_image_info_t:
         char *global_id
         rbd_mirror_image_state_t state
         bint primary
+
+    ctypedef struct rbd_mirror_image_info2_t:
+        char *global_id
+        rbd_mirror_image_state_t state
+        bint primary
+        uint64_t flags
 
     ctypedef enum rbd_mirror_image_status_state_t:
         _MIRROR_IMAGE_STATUS_STATE_UNKNOWN "MIRROR_IMAGE_STATUS_STATE_UNKNOWN"
@@ -645,6 +654,9 @@ cdef extern from "rbd/librbd.h" nogil:
 
     int rbd_mirror_image_enable2(rbd_image_t image,
                                  rbd_mirror_image_mode_t mode)
+    int rbd_mirror_image_enable3(rbd_image_t image,
+                                 rbd_mirror_image_mode_t mode,
+                                 uint64_t flags)
     int rbd_mirror_image_disable(rbd_image_t image, bint force)
     int rbd_mirror_image_promote(rbd_image_t image, bint force)
     int rbd_mirror_image_demote(rbd_image_t image)
@@ -659,6 +671,11 @@ cdef extern from "rbd/librbd.h" nogil:
                                   size_t info_size)
     void rbd_mirror_image_get_info_cleanup(
         rbd_mirror_image_info_t *mirror_image_info)
+    int rbd_mirror_image_get_info2(rbd_image_t image,
+                                  rbd_mirror_image_info2_t *mirror_image_info,
+                                  size_t info_size)
+    void rbd_mirror_image_get_info2_cleanup(
+        rbd_mirror_image_info2_t *mirror_image_info)
     int rbd_aio_mirror_image_get_info(
         rbd_image_t image, rbd_mirror_image_info_t *mirror_image_info,
         size_t info_size, rbd_completion_t c)
