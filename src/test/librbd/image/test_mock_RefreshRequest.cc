@@ -987,6 +987,83 @@ TEST_F(TestMockImageRefreshRequest, SuccessChildBeingFlattened) {
   ASSERT_EQ(0, ctx.wait());
 }
 
+TEST_F(TestMockImageRefreshRequest, KeepSnapshotParent) {
+  REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
+
+  librbd::ImageCtx *ictx;
+  librbd::ImageCtx *ictx2 = nullptr;
+  std::string clone_name = get_temp_image_name();
+
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+  ASSERT_EQ(0, snap_create(*ictx, "snap"));
+  ASSERT_EQ(0, snap_protect(*ictx, "snap"));
+  BOOST_SCOPE_EXIT_ALL((&)) {
+    if (ictx2 != nullptr) {
+      ASSERT_EQ(0, ictx2->operations->snap_remove(
+          cls::rbd::UserSnapshotNamespace(), "snap"));
+      close_image(ictx2);
+    }
+
+    librbd::NoOpProgressContext no_op;
+    ASSERT_EQ(0, librbd::api::Image<>::remove(m_ioctx, clone_name, no_op));
+    ASSERT_EQ(0, ictx->operations->snap_unprotect(
+        cls::rbd::UserSnapshotNamespace(), "snap"));
+  };
+
+  int order = ictx->order;
+  // without deep-flatten, snapshots keep the parent after flatten
+  ASSERT_EQ(0, librbd::clone(m_ioctx, m_image_name.c_str(), "snap", m_ioctx,
+                             clone_name.c_str(),
+                             ictx->features & ~RBD_FEATURE_DEEP_FLATTEN,
+                             &order, 0, 0));
+
+  ASSERT_EQ(0, open_image(clone_name, &ictx2));
+  ASSERT_EQ(0, snap_create(*ictx2, "snap"));
+
+  librbd::NoOpProgressContext no_op;
+  ASSERT_EQ(0, flatten(*ictx2, no_op));
+
+  // simulate rbd-mirror opening the remote parent by hand after the source
+  // clone was flattened: an open parent ctx pinned to the parent snapshot
+  auto mock_parent = new MockImageCtx(*ictx);
+  mock_parent->snap_id = ictx->snap_ids.begin()->second;
+
+  MockRefreshImageCtx mock_image_ctx(*ictx2);
+  MockExclusiveLock mock_exclusive_lock;
+  mock_image_ctx.keep_snapshot_parent = true;
+  mock_image_ctx.parent = mock_parent;
+  expect_op_work_queue(mock_image_ctx);
+  expect_test_features(mock_image_ctx);
+
+  mock_image_ctx.features &= ~RBD_FEATURE_OPERATIONS;
+
+  InSequence seq;
+  expect_get_mutable_metadata(mock_image_ctx, mock_image_ctx.features, 0);
+  expect_get_parent(mock_image_ctx, 0);
+  MockGetMetadataRequest mock_get_metadata_request;
+  expect_get_metadata(mock_image_ctx, mock_get_metadata_request,
+                      mock_image_ctx.header_oid, {}, 0);
+  expect_get_metadata(mock_image_ctx, mock_get_metadata_request, RBD_INFO, {},
+                      0);
+  expect_apply_metadata(mock_image_ctx, 0);
+  expect_get_group(mock_image_ctx, 0);
+  expect_get_snapshots(mock_image_ctx, false, 0);
+  if (ictx->test_features(RBD_FEATURE_EXCLUSIVE_LOCK)) {
+    expect_init_exclusive_lock(mock_image_ctx, mock_exclusive_lock, 0);
+  }
+  expect_add_snap(mock_image_ctx, "snap",
+                  ictx2->snap_ids.begin()->second);
+  EXPECT_CALL(mock_image_ctx, rebuild_data_io_context());
+
+  C_SaferCond ctx;
+  MockRefreshRequest *req = new MockRefreshRequest(mock_image_ctx, false,
+                                                   false, &ctx);
+  req->send();
+
+  ASSERT_EQ(0, ctx.wait());
+  delete mock_parent;
+}
+
 TEST_F(TestMockImageRefreshRequest, ChildEnoentRetriesLimit) {
   REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
 
