@@ -33,6 +33,7 @@ from rbd import (RBD, Group, Image, ImageNotFound, InvalidArgument, ImageExists,
                  RBD_MIRROR_IMAGE_ENABLED, RBD_MIRROR_IMAGE_DISABLED,
                  MIRROR_IMAGE_STATUS_STATE_UNKNOWN,
                  RBD_MIRROR_IMAGE_MODE_JOURNAL, RBD_MIRROR_IMAGE_MODE_SNAPSHOT,
+                 RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN,
                  RBD_LOCK_MODE_EXCLUSIVE, RBD_LOCK_MODE_EXCLUSIVE_TRANSIENT,
                  RBD_OPERATION_FEATURE_GROUP,
                  RBD_OPERATION_FEATURE_CLONE_CHILD,
@@ -2943,6 +2944,34 @@ class TestMirroring(object):
         eq([peer_uuid], snap['mirror']['mirror_peer_uuids'])
 
         self.rbd.mirror_peer_remove(ioctx, peer_uuid)
+
+    @require_features([RBD_FEATURE_LAYERING])
+    def test_mirror_image_enable_flatten(self):
+        self.rbd.mirror_mode_set(ioctx, RBD_MIRROR_MODE_IMAGE)
+        self.image.create_snap('snap1')
+        self.image.protect_snap('snap1')
+        clone_name = get_temp_image_name()
+        self.rbd.clone(ioctx, image_name, 'snap1', ioctx, clone_name,
+                       features)
+        try:
+            with Image(ioctx, clone_name) as clone:
+                # parent is not mirrored; the flatten policy allows it
+                clone.mirror_image_enable(RBD_MIRROR_IMAGE_MODE_SNAPSHOT,
+                                          RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN)
+
+                info = clone.mirror_image_get_info2()
+                eq(RBD_MIRROR_IMAGE_ENABLED, info['state'])
+                eq(RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN, info['flags'])
+
+                # the legacy dict keeps its unchanged keys
+                info = clone.mirror_image_get_info()
+                eq(['global_id', 'primary', 'state'], sorted(info.keys()))
+
+                clone.mirror_image_disable(False)
+        finally:
+            self.rbd.remove(ioctx, clone_name)
+            self.image.unprotect_snap('snap1')
+            self.image.remove_snap('snap1')
 
 class TestTrash(object):
 

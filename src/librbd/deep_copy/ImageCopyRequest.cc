@@ -4,6 +4,7 @@
 #include "ImageCopyRequest.h"
 #include "ObjectCopyRequest.h"
 #include "common/errno.h"
+#include "librbd/ObjectMap.h"
 #include "librbd/Utils.h"
 #include "librbd/asio/ContextWQ.h"
 #include "librbd/deep_copy/Handler.h"
@@ -101,9 +102,29 @@ void ImageCopyRequest<I>::map_src_objects(uint64_t dst_object,
 
 template <typename I>
 void ImageCopyRequest<I>::compute_diff() {
-  if (m_flatten) {
+  if (m_flatten && m_src_snap_id_start == 0) {
     send_object_copies();
     return;
+  }
+
+  if (m_flatten && m_src_snap_id_start > 0) {
+    std::shared_lock image_locker{m_src_image_ctx->image_lock};
+    uint64_t start_overlap = 0;
+    uint64_t end_overlap = 0;
+    int r = m_src_image_ctx->get_parent_overlap(m_src_snap_id_start,
+                                                &start_overlap);
+    if (r == 0) {
+      r = m_src_image_ctx->get_parent_overlap(m_src_snap_id_end, &end_overlap);
+    }
+    image_locker.unlock();
+    if (r < 0) {
+      lderr(m_cct) << "failed getting parent overlap: " << cpp_strerror(r)
+                   << dendl;
+      finish(r);
+      return;
+    }
+    m_start_overlap = start_overlap;
+    m_end_overlap = end_overlap;
   }
 
   ldout(m_cct, 10) << dendl;
@@ -191,6 +212,24 @@ void ImageCopyRequest<I>::send_next_object_copy() {
   ldout(m_cct, 20) << "object_num=" << ono << dendl;
   ++m_current_ops;
 
+  bool intersects_dropped_overlap = false;
+  bool intersects_inherited_overlap = false;
+  if (m_flatten && m_src_snap_id_start > 0 && m_start_overlap > 0) {
+    std::vector<std::pair<uint64_t, uint64_t>> image_extents;
+    Striper::extent_to_file(m_cct, &m_dst_image_ctx->layout, ono, 0,
+                            m_dst_image_ctx->layout.object_size,
+                            image_extents);
+    for (auto& [off, len] : image_extents) {
+      if (m_start_overlap > m_end_overlap &&
+          off < m_start_overlap && off + len > m_end_overlap) {
+        intersects_dropped_overlap = true;
+      }
+      if (off < m_end_overlap) {
+        intersects_inherited_overlap = true;
+      }
+    }
+  }
+
   uint8_t object_diff_state = object_map::DIFF_STATE_HOLE;
   if (m_object_diff_state.size() > 0) {
     std::set<uint64_t> src_objects;
@@ -211,10 +250,46 @@ void ImageCopyRequest<I>::send_next_object_copy() {
       }
     }
 
-    if (object_diff_state == object_map::DIFF_STATE_HOLE) {
-      ldout(m_cct, 20) << "skipping non-existent object " << ono << dendl;
-      create_async_context_callback(*m_src_image_ctx, ctx)->complete(0);
-      return;
+    if (object_diff_state == object_map::DIFF_STATE_HOLE &&
+        !intersects_dropped_overlap) {
+      bool dst_inherited_exists = false;
+      if (intersects_inherited_overlap &&
+          m_dst_image_ctx->test_features(RBD_FEATURE_OBJECT_MAP)) {
+        std::shared_lock image_locker{m_dst_image_ctx->image_lock};
+        if (m_dst_image_ctx->object_map != nullptr &&
+            m_dst_image_ctx->object_map->object_may_exist(ono)) {
+          dst_inherited_exists = true;
+        }
+      }
+      if (dst_inherited_exists) {
+        // populate destination snapshot object-map entries for inherited
+        // folded objects without reading or rewriting their data
+        object_diff_state = object_map::DIFF_STATE_DATA;
+      } else {
+        ldout(m_cct, 20) << "skipping non-existent object " << ono << dendl;
+        create_async_context_callback(*m_src_image_ctx, ctx)->complete(0);
+        return;
+      }
+    }
+    if (m_flatten && m_src_snap_id_start > 0 &&
+        object_diff_state == object_map::DIFF_STATE_DATA &&
+        !intersects_dropped_overlap &&
+        m_dst_image_ctx->test_features(RBD_FEATURE_OBJECT_MAP)) {
+      bool dst_exists = true;
+      {
+        std::shared_lock image_locker{m_dst_image_ctx->image_lock};
+        if (m_dst_image_ctx->object_map != nullptr &&
+            !m_dst_image_ctx->object_map->object_may_exist(ono)) {
+          dst_exists = false;
+        }
+      }
+      if (!dst_exists) {
+        // unchanged source whiteout already removed on standalone destination
+        ldout(m_cct, 20) << "skipping absent clean folded object " << ono
+                         << dendl;
+        create_async_context_callback(*m_src_image_ctx, ctx)->complete(0);
+        return;
+      }
     }
   }
 
@@ -222,7 +297,8 @@ void ImageCopyRequest<I>::send_next_object_copy() {
   if (m_flatten) {
     flags |= OBJECT_COPY_REQUEST_FLAG_FLATTEN;
   }
-  if (object_diff_state == object_map::DIFF_STATE_DATA) {
+  if (object_diff_state == object_map::DIFF_STATE_DATA &&
+      !intersects_dropped_overlap) {
     // no source objects have been updated and at least one has clean data
     flags |= OBJECT_COPY_REQUEST_FLAG_EXISTS_CLEAN;
   }

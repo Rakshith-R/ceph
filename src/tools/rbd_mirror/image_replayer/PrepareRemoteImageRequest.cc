@@ -261,6 +261,7 @@ void PrepareRemoteImageRequest<I>::finalize_snapshot_state_builder() {
   state_builder->remote_mirror_peer_uuid = m_remote_pool_meta.mirror_peer_uuid;
   state_builder->remote_image_id = m_remote_image_id;
   state_builder->remote_promotion_state = m_promotion_state;
+  state_builder->remote_mirror_flags = m_mirror_image.flags;
 }
 
 template <typename I>

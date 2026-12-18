@@ -820,6 +820,67 @@ form:
 
    The command prints ``Mirroring enabled``.
 
+.. _rbd-mirroring-folded-clone:
+
+Folded Clone Mirroring
+----------------------
+
+By default, when snapshot-based mirroring is used to mirror a clone, the
+mirrored parent image must also be mirrored and present on the destination
+cluster. ``Folded`` snapshot mirroring removes that requirement: the
+destination image is created as a standalone image and the parent data
+inherited by the source clone is materialized into the destination during
+the initial synchronization.
+
+Folded mirroring is enabled per image. The command takes this form:
+
+.. prompt:: bash #
+
+   rbd mirror image enable {pool-name}/{image-name} snapshot --flatten
+
+Notes:
+
+- ``--flatten`` is only valid with ``snapshot`` mode. It is rejected for
+  ``journal`` mode. It is also rejected for images that are not clones.
+- The source image and its parent relationship are not modified.
+- The parent image must remain readable by the remote mirroring client while
+  the source image or any snapshot being replayed retains parent overlap
+  (including during initial synchronization, incremental replay such as
+  snapshot rollbacks that restore inherited data, and when reopening the
+  source clone), including for parents that reside in a different pool.
+- If the destination already contains a clone (for example, because plain
+  snapshot mirroring was enabled previously), the mirror daemon refuses to
+  replay and reports that a ``parentless`` destination is required. Run
+  ``rbd mirror image resync {pool-name}/{image-name}`` on the non-primary
+  image to recreate it. No destructive action is taken automatically.
+- The flatten policy is immutable for the lifetime of a mirroring
+  configuration. To change it, disable mirroring and re-enable it.
+- ``rbd info`` on the image displays the configured policy as
+  ``mirroring flatten: true`` and ``rbd mirror image status`` displays the
+  policy as ``flatten:     true``. A displayed policy is a configuration
+  value, not proof that a destination has completed a folded
+  synchronization; verify a completed snapshot exists before relying on the
+  destination for disaster recovery.
+- Promotion of the folded destination works without a parent dependency.
+  After a failover, the original clone remains a clone: re-establishing
+  the original primary as the secondary requires ``rbd mirror image
+  resync`` on it, which deletes that clone and its snapshots and copies
+  the full image back. Subsequent role reversals behave incrementally
+  once both images are parentless.
+- Parent images no longer need to be mirrored when all of their mirrored
+  clones use folded snapshot mirroring.
+- Initial synchronization bandwidth, destination capacity and the number of
+  objects copied scale with the full logical size of the image, including
+  inherited data. Multiple folded clones of the same parent duplicate the
+  shared parent data on the destination.
+- Both peer clusters must run OSD/object-class and ``rbd-mirror`` builds
+  that support mirror image policy flags (minimum compatible OSD release
+  Vampire or later). Mixed-version clusters are rejected when enabling the
+  policy or creating a folded destination.
+- All librbd clients and peer ``rbd-mirror`` daemons that access a folded
+  image must also run Vampire or later; older clients fail with
+  ``-EBADMSG`` when reading the mirroring record of a folded image.
+
 .. _rbd-mirroring-enable-journaling:
 
 Enable Image Journaling Feature

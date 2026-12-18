@@ -1717,7 +1717,7 @@
   
   rbd help mirror image enable
   usage: rbd mirror image enable [--pool <pool>] [--namespace <namespace>] 
-                                 [--image <image>] 
+                                 [--image <image>] [--flatten] 
                                  <image-spec> [<mode>] 
   
   Enable RBD mirroring for an image.
@@ -1732,6 +1732,9 @@
     -p [ --pool ] arg    pool name
     --namespace arg      namespace name
     --image arg          image name
+    --flatten            snapshot mirroring only: materialize parent (inherited)
+                         data into a single standalone image on the destination
+                         cluster
   
   rbd help mirror image promote
   usage: rbd mirror image promote [--force] [--pool <pool>] 

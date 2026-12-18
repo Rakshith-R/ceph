@@ -78,6 +78,7 @@ MockImageCtx::MockImageCtx(librbd::ImageCtx &image_ctx)
     read_flags(image_ctx.read_flags),
     ignore_migrating(image_ctx.ignore_migrating),
     enable_sparse_copyup(image_ctx.enable_sparse_copyup),
+    keep_snapshot_parent(image_ctx.keep_snapshot_parent),
     mtime_update_interval(image_ctx.mtime_update_interval),
     atime_update_interval(image_ctx.atime_update_interval),
     cache(image_ctx.cache),

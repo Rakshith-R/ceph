@@ -150,6 +150,10 @@ enum MirrorImageState {
   MIRROR_IMAGE_STATE_CREATING  = 3,
 };
 
+enum MirrorImageFlag {
+  MIRROR_IMAGE_FLAG_FLATTEN = 1 << 0,
+};
+
 struct MirrorImage {
   MirrorImage() {
   }
@@ -161,6 +165,7 @@ struct MirrorImage {
   MirrorImageMode mode = MIRROR_IMAGE_MODE_JOURNAL;
   std::string global_image_id;
   MirrorImageState state = MIRROR_IMAGE_STATE_DISABLING;
+  uint32_t flags = 0;
 
   void encode(ceph::buffer::list &bl) const;
   void decode(ceph::buffer::list::const_iterator &it);

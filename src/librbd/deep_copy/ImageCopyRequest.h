@@ -94,6 +94,8 @@ private:
 
   uint64_t m_object_no = 0;
   uint64_t m_end_object_no = 0;
+  uint64_t m_start_overlap = 0;
+  uint64_t m_end_overlap = 0;
   uint64_t m_current_ops = 0;
   std::priority_queue<
     uint64_t, std::vector<uint64_t>, std::greater<uint64_t>> m_copied_objects;

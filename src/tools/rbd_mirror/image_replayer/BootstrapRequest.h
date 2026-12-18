@@ -79,6 +79,7 @@ public:
   void cancel() override;
 
   std::string get_local_image_name() const;
+  std::string get_error_description() const;
 
 private:
   /**
@@ -143,6 +144,7 @@ private:
   std::string m_prepare_local_image_name;
 
   bool m_syncing = false;
+  std::string m_error_description;
   ImageSync<ImageCtxT> *m_image_sync = nullptr;
 
   void prepare_local_image();

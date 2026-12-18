@@ -93,6 +93,10 @@ void get_arguments_enable(po::options_description *positional,
   positional->add_options()
     ("mode", po::value<std::string>()->default_value(""),
      "mirror image mode (journal or snapshot) [default: journal]");
+  options->add_options()
+    ("flatten", po::bool_switch(),
+     "snapshot mirroring only: materialize parent (inherited) data into a "
+     "single standalone image on the destination cluster");
 }
 
 void get_arguments_disable(po::options_description *positional,
@@ -137,7 +141,16 @@ int execute_enable_disable(const po::variables_map &vm, bool enable,
       std::cerr << "rbd: invalid mode name: " << mode_arg << std::endl;
       return -EINVAL;
     }
-    r = image.mirror_image_enable2(mode);
+    uint64_t flags = 0;
+    if (vm["flatten"].as<bool>()) {
+      flags |= RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN;
+    }
+    if (flags != 0 && mode != RBD_MIRROR_IMAGE_MODE_SNAPSHOT) {
+      std::cerr << "rbd: --flatten requires snapshot mirroring mode"
+                << std::endl;
+      return -EINVAL;
+    }
+    r = image.mirror_image_enable3(mode, flags);
   } else {
     r = image.mirror_image_disable(force);
   }
@@ -375,6 +388,14 @@ int execute_status(const po::variables_map &vm,
     }
   }
 
+  librbd::mirror_image_info2_t info2{};
+  bool have_info2 =
+    image.mirror_image_get_info2(&info2, sizeof(info2)) == 0 &&
+    info2.state != RBD_MIRROR_IMAGE_DISABLED;
+  bool flatten_enabled =
+    have_info2 &&
+    (info2.flags & RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN) != 0;
+
   std::vector<librbd::snap_info_t> snaps;
   if (status.info.primary && status.info.state == RBD_MIRROR_IMAGE_ENABLED) {
     librbd::mirror_image_mode_t mode = RBD_MIRROR_IMAGE_MODE_JOURNAL;
@@ -408,6 +429,9 @@ int execute_status(const po::variables_map &vm,
     formatter->open_object_section("image");
     formatter->dump_string("name", image_name);
     formatter->dump_string("global_id", status.info.global_id);
+    if (have_info2) {
+      formatter->dump_bool("flatten", flatten_enabled);
+    }
     if (local_site_r >= 0) {
       formatter->dump_string("state", utils::mirror_image_site_status_state(
         local_status));
@@ -466,6 +490,10 @@ int execute_status(const po::variables_map &vm,
   } else {
     std::cout << image_name << ":\n"
 	      << "  global_id:   " << status.info.global_id << "\n";
+    if (have_info2) {
+      std::cout << "  flatten:     " << (flatten_enabled ? "true" : "false")
+                << "\n";
+    }
     if (local_site_r >= 0) {
       std::cout << "  state:       " << utils::mirror_image_site_status_state(
                   local_status) << "\n"

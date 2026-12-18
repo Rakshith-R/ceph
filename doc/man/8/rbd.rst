@@ -507,7 +507,7 @@ Commands
   configured in ``image`` mode for the image's pool, then it
   must be disabled for each image individually.
 
-:command:`mirror image enable` *image-spec* *mode*
+:command:`mirror image enable` [--flatten] *image-spec* *mode*
   Enable RBD mirroring for an image. If the mirroring is
   configured in ``image`` mode for the image's pool, then it
   must be enabled for each image individually.
@@ -515,6 +515,11 @@ Commands
   The mirror image mode can either be ``journal`` (default) or
   ``snapshot``. The ``journal`` mode requires the RBD journaling
   feature.
+
+  With ``--flatten`` (``snapshot`` mode only), the destination image is
+  created as a standalone image and inherited parent data is materialized
+  during initial synchronization without modifying the source clone.
+  See the ``rbd-mirroring`` chapter of the RBD documentation for details.
 
 :command:`mirror image promote` [--force] *image-spec*
   Promote a non-primary image to primary for RBD mirroring.

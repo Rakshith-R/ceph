@@ -250,6 +250,7 @@ struct MockImageCtx {
   uint32_t read_flags;
   bool ignore_migrating;
   bool enable_sparse_copyup;
+  bool keep_snapshot_parent = false;
   uint64_t mtime_update_interval;
   uint64_t atime_update_interval;
   bool cache;

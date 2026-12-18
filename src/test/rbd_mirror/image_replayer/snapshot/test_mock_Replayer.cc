@@ -4,6 +4,7 @@
 #include "test/rbd_mirror/test_mock_fixture.h"
 #include "librbd/deep_copy/ImageCopyRequest.h"
 #include "librbd/deep_copy/SnapshotCopyRequest.h"
+#include "librbd/image/RefreshParentRequest.h"
 #include "librbd/mirror/ImageStateUpdateRequest.h"
 #include "librbd/mirror/snapshot/CreateNonPrimaryRequest.h"
 #include "librbd/mirror/snapshot/GetImageStateRequest.h"
@@ -36,6 +37,38 @@ struct MockTestImageCtx : public librbd::MockImageCtx {
 
 } // anonymous namespace
 
+namespace image {
+
+template <>
+class RefreshParentRequest<librbd::MockTestImageCtx> {
+public:
+  static RefreshParentRequest* s_instance;
+  Context* on_finish = nullptr;
+
+  static RefreshParentRequest* create(
+      librbd::MockTestImageCtx& child_image_ctx,
+      const ParentImageInfo& parent_md,
+      const MigrationInfo& migration_info,
+      Context* on_finish) {
+    ceph_assert(s_instance != nullptr);
+    s_instance->on_finish = on_finish;
+    return s_instance;
+  }
+
+  RefreshParentRequest() {
+    s_instance = this;
+  }
+
+  MOCK_METHOD0(send, void());
+  MOCK_METHOD0(apply, void());
+  MOCK_METHOD1(finalize, void(Context*));
+};
+
+RefreshParentRequest<librbd::MockTestImageCtx>*
+  RefreshParentRequest<librbd::MockTestImageCtx>::s_instance = nullptr;
+
+} // namespace image
+
 namespace deep_copy {
 
 template <>
@@ -45,6 +78,7 @@ struct ImageCopyRequest<MockTestImageCtx> {
   uint64_t dst_snap_id_start;
   librbd::deep_copy::ObjectNumber object_number;
   librbd::SnapSeqs snap_seqs;
+  bool flatten = false;
 
   static ImageCopyRequest* s_instance;
   static ImageCopyRequest* create(MockTestImageCtx *src_image_ctx,
@@ -63,6 +97,7 @@ struct ImageCopyRequest<MockTestImageCtx> {
     s_instance->dst_snap_id_start = dst_snap_id_start;
     s_instance->object_number = object_number;
     s_instance->snap_seqs = snap_seqs;
+    s_instance->flatten = flatten;
     s_instance->on_finish = on_finish;
     return s_instance;
   }
@@ -360,6 +395,7 @@ struct StateBuilder<librbd::MockTestImageCtx> {
   librbd::MockTestImageCtx* remote_image_ctx;
 
   std::string remote_mirror_uuid = "remote mirror uuid";
+  uint32_t remote_mirror_flags = 0;
 
   librbd::mirror::snapshot::ImageMeta<librbd::MockTestImageCtx>*
     local_image_meta = nullptr;
@@ -586,16 +622,18 @@ public:
                          uint64_t src_snap_id_start, uint64_t src_snap_id_end,
                          uint64_t dst_snap_id_start,
                          const librbd::deep_copy::ObjectNumber& object_number,
-                         const librbd::SnapSeqs& snap_seqs, int r) {
+                         const librbd::SnapSeqs& snap_seqs, int r,
+                         bool flatten = false) {
     EXPECT_CALL(mock_image_copy_request, send())
       .WillOnce(Invoke([this, &req=mock_image_copy_request, src_snap_id_start,
                         src_snap_id_end, dst_snap_id_start, object_number,
-                        snap_seqs, r]() {
+                        snap_seqs, r, flatten]() {
         ASSERT_EQ(src_snap_id_start, req.src_snap_id_start);
         ASSERT_EQ(src_snap_id_end, req.src_snap_id_end);
         ASSERT_EQ(dst_snap_id_start, req.dst_snap_id_start);
         ASSERT_EQ(object_number, req.object_number);
         ASSERT_EQ(snap_seqs, req.snap_seqs);
+        ASSERT_EQ(flatten, req.flatten);
         m_threads->work_queue->queue(req.on_finish, r);
       }));
   }
@@ -748,6 +786,7 @@ TEST_F(TestMockImageReplayerSnapshotReplayer, InitShutDown) {
                                    mock_replayer_listener,
                                    mock_image_meta,
                                    &update_watch_ctx));
+  ASSERT_FALSE(mock_remote_image_ctx.keep_snapshot_parent);
   ASSERT_EQ(0, shut_down_entry_replayer(mock_replayer, mock_threads,
                                         mock_local_image_ctx,
                                         mock_remote_image_ctx));
@@ -1004,7 +1043,7 @@ TEST_F(TestMockImageReplayerSnapshotReplayer, InterruptedSyncInitial) {
   expect_notify_sync_request(mock_instance_watcher, mock_local_image_ctx.id, 0);
   MockImageCopyRequest mock_image_copy_request;
   expect_image_copy(mock_image_copy_request, 0, 1, 0,
-                    librbd::deep_copy::ObjectNumber{123U},
+                    librbd::deep_copy::ObjectNumber{122U},
                     {{1, CEPH_NOSNAP}}, 0);
   MockApplyImageStateRequest mock_apply_state_request;
   expect_apply_image_state(mock_apply_state_request, 0);
@@ -1099,7 +1138,7 @@ TEST_F(TestMockImageReplayerSnapshotReplayer, InterruptedSyncDelta) {
   expect_notify_sync_request(mock_instance_watcher, mock_local_image_ctx.id, 0);
   MockImageCopyRequest mock_image_copy_request;
   expect_image_copy(mock_image_copy_request, 1, 2, 11,
-                    librbd::deep_copy::ObjectNumber{123U},
+                    librbd::deep_copy::ObjectNumber{122U},
                     {{2, CEPH_NOSNAP}}, 0);
   MockApplyImageStateRequest mock_apply_state_request;
   expect_apply_image_state(mock_apply_state_request, 0);
@@ -1222,7 +1261,7 @@ TEST_F(TestMockImageReplayerSnapshotReplayer, InterruptedSyncDeltaDemote) {
   expect_notify_sync_request(mock_instance_watcher, mock_local_image_ctx.id, 0);
   MockImageCopyRequest mock_image_copy_request;
   expect_image_copy(mock_image_copy_request, 1, 2, 11,
-                    librbd::deep_copy::ObjectNumber{123U},
+                    librbd::deep_copy::ObjectNumber{122U},
                     {{2, CEPH_NOSNAP}}, 0);
   MockApplyImageStateRequest mock_apply_state_request;
   expect_apply_image_state(mock_apply_state_request, 0);
@@ -3586,6 +3625,119 @@ TEST_F(TestMockImageReplayerSnapshotReplayer, PruneObsoleteNonPrimaryDemotedSnap
   // wake-up replayer
   update_watch_ctx->handle_notify();
   ASSERT_EQ(0, wait_for_notification(1));
+
+  ASSERT_EQ(0, shut_down_entry_replayer(mock_replayer, mock_threads,
+                                        mock_local_image_ctx,
+                                        mock_remote_image_ctx));
+}
+
+TEST_F(TestMockImageReplayerSnapshotReplayer,
+       FlattenSnapshotOverlapWithoutParent) {
+  librbd::MockTestImageCtx mock_local_image_ctx{*m_local_image_ctx};
+  librbd::MockTestImageCtx mock_remote_image_ctx{*m_remote_image_ctx};
+  mock_remote_image_ctx.parent = nullptr;
+
+  MockThreads mock_threads(m_threads);
+  expect_work_queue_repeatedly(mock_threads);
+
+  MockReplayerListener mock_replayer_listener;
+  expect_notification(mock_threads, mock_replayer_listener);
+
+  InSequence seq;
+
+  MockInstanceWatcher mock_instance_watcher;
+  MockImageMeta mock_image_meta;
+  MockStateBuilder mock_state_builder(mock_local_image_ctx,
+                                      mock_remote_image_ctx,
+                                      mock_image_meta);
+  mock_state_builder.remote_mirror_flags = cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN;
+  MockReplayer mock_replayer{&mock_threads, &mock_instance_watcher,
+                             "local mirror uuid", "local mirror peer uuid",
+                             &m_pool_meta_cache, &mock_state_builder,
+                             &mock_replayer_listener};
+  m_pool_meta_cache.set_remote_pool_meta(
+    m_remote_fsid, m_remote_io_ctx.get_id(),
+    {"remote mirror uuid", "remote mirror peer uuid"});
+
+  librbd::UpdateWatchCtx* update_watch_ctx = nullptr;
+  ASSERT_EQ(0, init_entry_replayer(mock_replayer, mock_threads,
+                                   mock_local_image_ctx,
+                                   mock_remote_image_ctx,
+                                   mock_replayer_listener,
+                                   mock_image_meta,
+                                   &update_watch_ctx));
+  ASSERT_TRUE(mock_remote_image_ctx.keep_snapshot_parent);
+
+  // historical user snapshot still has parent overlap, while HEAD was shrunk
+  // to zero and regrown so remote_image_ctx.parent is null
+  mock_remote_image_ctx.snap_info = {
+    {1U, librbd::SnapInfo{"user_snap", cls::rbd::UserSnapshotNamespace{},
+       4096, librbd::ParentImageInfo{{1, "", "parent_id", 1}, 4096}, 0, 0, {}}},
+    {2U, librbd::SnapInfo{"mirror_snap", cls::rbd::MirrorSnapshotNamespace{
+       cls::rbd::MIRROR_SNAPSHOT_STATE_PRIMARY, {"remote mirror peer uuid"}, "",
+       CEPH_NOSNAP, true, 0, {}},
+       4096, {}, 0, 0, {}}}};
+
+  expect_load_image_meta(mock_image_meta, false, 0);
+  expect_is_refresh_required(mock_remote_image_ctx, false);
+  expect_is_refresh_required(mock_local_image_ctx, false);
+  MockSnapshotCopyRequest mock_snapshot_copy_request;
+  expect_snapshot_copy(mock_snapshot_copy_request, 0, 2, 0,
+                       {{1, 10}, {2, CEPH_NOSNAP}}, 0);
+  MockGetImageStateRequest mock_get_image_state_request;
+  expect_get_image_state(mock_get_image_state_request, 2, 0);
+  MockCreateNonPrimaryRequest mock_create_non_primary_request;
+  expect_create_non_primary_request(mock_create_non_primary_request,
+                                    false, "remote mirror uuid", 2,
+                                    {{1, 10}, {2, CEPH_NOSNAP}}, 11, 0);
+  MockImageStateUpdateRequest mock_image_state_update_request;
+  expect_update_mirror_image_state(mock_image_state_update_request, 0);
+
+  // Replayer must open the parent for the pending snapshot rather than stall
+  auto* mock_refresh_parent =
+    new librbd::image::RefreshParentRequest<librbd::MockTestImageCtx>();
+  EXPECT_CALL(*mock_refresh_parent, send())
+    .WillOnce(Invoke([this, mock_refresh_parent]() {
+      m_threads->work_queue->queue(mock_refresh_parent->on_finish, 0);
+    }));
+  EXPECT_CALL(*mock_refresh_parent, apply())
+    .WillOnce(Invoke([&mock_remote_image_ctx]() {
+      mock_remote_image_ctx.parent = &mock_remote_image_ctx;
+    }));
+  EXPECT_CALL(*mock_refresh_parent, finalize(_))
+    .WillOnce(Invoke([this](Context* ctx) {
+      m_threads->work_queue->queue(ctx, 0);
+    }));
+
+  expect_notify_sync_request(mock_instance_watcher, mock_local_image_ctx.id, 0);
+  MockImageCopyRequest mock_image_copy_request;
+  expect_image_copy(mock_image_copy_request, 0, 2, 0, {},
+                    {{1, 10}, {2, CEPH_NOSNAP}}, 0, true);
+  MockApplyImageStateRequest mock_apply_state_request;
+  expect_apply_image_state(mock_apply_state_request, 0);
+  expect_mirror_image_snapshot_set_copy_progress(
+    mock_local_image_ctx, 11, true, 0, 0);
+  expect_notify_update(mock_local_image_ctx);
+  expect_notify_sync_complete(mock_instance_watcher, mock_local_image_ctx.id);
+
+  // idle
+  expect_load_image_meta(mock_image_meta, false, 0);
+  expect_is_refresh_required(mock_remote_image_ctx, false);
+  expect_is_refresh_required(mock_local_image_ctx, true);
+  expect_refresh(
+    mock_local_image_ctx, {
+      {11U, librbd::SnapInfo{"mirror_snap", cls::rbd::MirrorSnapshotNamespace{
+        cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY,
+        {"local mirror peer uuid"}, "remote mirror uuid", 2, true, 0,
+        {{1, 10}, {2, CEPH_NOSNAP}}},
+       4096, {}, 0, 0, {}}},
+    }, 0);
+
+  update_watch_ctx->handle_notify();
+
+  ASSERT_EQ(0, wait_for_notification(2));
+  ASSERT_FALSE(mock_replayer.is_replaying());
+  ASSERT_EQ(0, mock_replayer.get_error_code());
 
   ASSERT_EQ(0, shut_down_entry_replayer(mock_replayer, mock_threads,
                                         mock_local_image_ctx,

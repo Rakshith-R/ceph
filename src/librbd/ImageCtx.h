@@ -213,6 +213,9 @@ namespace librbd {
     bool ignore_migrating = false;
     bool disable_zero_copy = false;
     bool enable_sparse_copyup = false;
+    // rbd-mirror: keep an open parent while a snapshot still references it,
+    // even when HEAD no longer has a parent (protected by image_lock)
+    bool keep_snapshot_parent = false;
 
     /// Cached latency-sensitive configuration settings
     bool non_blocking_aio;

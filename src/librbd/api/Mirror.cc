@@ -17,7 +17,9 @@
 #include "librbd/Operations.h"
 #include "librbd/Utils.h"
 #include "librbd/api/Image.h"
+#include "librbd/api/Io.h"
 #include "librbd/api/Namespace.h"
+#include "librbd/io/ReadResult.h"
 #include "librbd/mirror/DemoteRequest.h"
 #include "librbd/mirror/DisableRequest.h"
 #include "librbd/mirror/EnableRequest.h"
@@ -38,6 +40,7 @@
 
 #include <algorithm>
 #include <shared_mutex> // for std::shared_lock
+#include <type_traits>
 
 #define dout_subsys ceph_subsys_rbd
 #undef dout_prefix
@@ -307,15 +310,19 @@ const char *pool_or_namespace(I *ictx) {
   }
 }
 
+static_assert(static_cast<uint64_t>(RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN) ==
+              static_cast<uint64_t>(cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN));
+
+template <typename InfoT>
 struct C_ImageGetInfo : public Context {
-  mirror_image_info_t *mirror_image_info;
+  InfoT *mirror_image_info;
   Context *on_finish;
 
   cls::rbd::MirrorImage mirror_image;
   mirror::PromotionState promotion_state = mirror::PROMOTION_STATE_PRIMARY;
   std::string primary_mirror_uuid;
 
-  C_ImageGetInfo(mirror_image_info_t *mirror_image_info, Context *on_finish)
+  C_ImageGetInfo(InfoT *mirror_image_info, Context *on_finish)
     : mirror_image_info(mirror_image_info), on_finish(on_finish) {
   }
 
@@ -332,12 +339,44 @@ struct C_ImageGetInfo : public Context {
       mirror_image.state);
     mirror_image_info->primary = (
       promotion_state == mirror::PROMOTION_STATE_PRIMARY);
+    if constexpr (std::is_same_v<InfoT, mirror_image_info2_t>) {
+      mirror_image_info->flags = mirror_image.flags;
+    }
 
     on_finish->complete(0);
   }
 };
 
-struct C_ImageGetGlobalStatus : public C_ImageGetInfo {
+template <typename I, typename InfoT>
+void image_get_info_impl(I *ictx, InfoT *mirror_image_info,
+                         Context *on_finish) {
+  CephContext *cct = ictx->cct;
+  ldout(cct, 20) << "ictx=" << ictx << dendl;
+
+  auto on_refresh = new LambdaContext(
+    [ictx, mirror_image_info, on_finish](int r) {
+      if (r < 0) {
+        lderr(ictx->cct) << "refresh failed: " << cpp_strerror(r) << dendl;
+        on_finish->complete(r);
+        return;
+      }
+
+      auto ctx = new C_ImageGetInfo<InfoT>(mirror_image_info, on_finish);
+      auto req = mirror::GetInfoRequest<I>::create(*ictx, &ctx->mirror_image,
+                                                   &ctx->promotion_state,
+                                                   &ctx->primary_mirror_uuid,
+                                                   ctx);
+      req->send();
+    });
+
+  if (ictx->state->is_refresh_required()) {
+    ictx->state->refresh(on_refresh);
+  } else {
+    on_refresh->complete(0);
+  }
+}
+
+struct C_ImageGetGlobalStatus : public C_ImageGetInfo<mirror_image_info_t> {
   std::string image_name;
   mirror_image_global_status_t *mirror_image_global_status;
 
@@ -347,7 +386,8 @@ struct C_ImageGetGlobalStatus : public C_ImageGetInfo {
       const std::string &image_name,
       mirror_image_global_status_t *mirror_image_global_status,
       Context *on_finish)
-    : C_ImageGetInfo(&mirror_image_global_status->info, on_finish),
+    : C_ImageGetInfo<mirror_image_info_t>(
+        &mirror_image_global_status->info, on_finish),
       image_name(image_name),
       mirror_image_global_status(mirror_image_global_status) {
   }
@@ -446,10 +486,48 @@ struct C_ImageSnapshotCreate : public Context {
 template <typename I>
 int Mirror<I>::image_enable(I *ictx, mirror_image_mode_t mode,
                             bool relax_same_pool_parent_check) {
+  return image_enable(ictx, mode, 0, relax_same_pool_parent_check);
+}
+
+template <typename I>
+int Mirror<I>::image_enable(I *ictx, mirror_image_mode_t mode,
+                            uint64_t flags,
+                            bool relax_same_pool_parent_check) {
   CephContext *cct = ictx->cct;
   ldout(cct, 20) << "ictx=" << ictx << " mode=" << mode
+                 << " flags=" << flags
                  << " relax_same_pool_parent_check="
                  << relax_same_pool_parent_check <<  dendl;
+
+  const uint64_t known_flags = RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN;
+  if ((flags & ~known_flags) != 0) {
+    lderr(cct) << "cannot enable mirroring: unknown flags " << flags << dendl;
+    return -EINVAL;
+  }
+  const bool flatten_requested =
+    (flags & RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN) != 0;
+  if (flatten_requested && mode != RBD_MIRROR_IMAGE_MODE_SNAPSHOT) {
+    lderr(cct) << "cannot enable mirroring: the flatten policy requires "
+               << "snapshot mirroring mode" << dendl;
+    return -EINVAL;
+  }
+
+  if (flatten_requested) {
+    librados::Rados rados(ictx->md_ctx);
+    int8_t require_osd_release;
+    int r = rados.get_min_compatible_osd(&require_osd_release);
+    if (r < 0) {
+      lderr(cct) << "failed to retrieve min OSD release: " << cpp_strerror(r)
+                 << dendl;
+      return r;
+    }
+    if (require_osd_release < CEPH_RELEASE_VAMPIRE) {
+      lderr(cct) << "cannot enable folded mirroring: all OSDs must support "
+                 << "mirror image policy flags (upgrade the cluster first)"
+                 << dendl;
+      return -ENOSYS;
+    }
+  }
 
   int r = ictx->state->refresh_if_required();
   if (r < 0) {
@@ -481,15 +559,77 @@ int Mirror<I>::image_enable(I *ictx, mirror_image_mode_t mode,
   {
     std::shared_lock image_locker{ictx->image_lock};
     ImageCtx *parent = ictx->parent;
-    if (parent) {
+    if (parent && !flatten_requested) {
       if (parent->md_ctx.get_id() != ictx->md_ctx.get_id() ||
           !relax_same_pool_parent_check) {
-        cls::rbd::MirrorImage mirror_image_internal;
-        r = cls_client::mirror_image_get(&(parent->md_ctx), parent->id,
-                                         &mirror_image_internal);
-        if (r == -ENOENT) {
-          lderr(cct) << "mirroring is not enabled for the parent" << dendl;
-          return -EINVAL;
+        cls::rbd::MirrorImage existing_mirror_image;
+        bool already_folded =
+          (cls_client::mirror_image_get(&ictx->md_ctx, ictx->id,
+                                        &existing_mirror_image) == 0 &&
+           existing_mirror_image.mode == cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT &&
+           (existing_mirror_image.flags &
+              cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN) != 0);
+        if (!already_folded) {
+          cls::rbd::MirrorImage mirror_image_internal;
+          r = cls_client::mirror_image_get(&(parent->md_ctx), parent->id,
+                                           &mirror_image_internal);
+          if (r == -ENOENT) {
+            lderr(cct) << "mirroring is not enabled for the parent" << dendl;
+            return -EINVAL;
+          }
+        }
+      }
+    }
+  }
+
+  if (flatten_requested) {
+    bool has_parent = false;
+    bool has_encryption = false;
+    uint64_t image_size = 0;
+    {
+      std::shared_lock image_locker{ictx->image_lock};
+      has_parent = (ictx->parent != nullptr);
+      has_encryption = (ictx->encryption_format != nullptr);
+      image_size = ictx->get_image_size(CEPH_NOSNAP);
+    }
+    if (!has_parent) {
+      cls::rbd::MirrorImage existing_mirror_image;
+      bool already_folded =
+        (cls_client::mirror_image_get(&ictx->md_ctx, ictx->id,
+                                      &existing_mirror_image) == 0 &&
+         (existing_mirror_image.flags &
+            cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN) != 0);
+      if (!already_folded) {
+        lderr(cct) << "cannot enable folded mirroring: image is not a clone"
+                   << dendl;
+        return -EINVAL;
+      }
+    }
+    if (has_parent) {
+      if (has_encryption) {
+        lderr(cct) << "cannot enable folded mirroring on an encrypted clone"
+                   << dendl;
+        return -EOPNOTSUPP;
+      }
+      static constexpr char RBD_CLONE_MAGIC[] = "RBDL\xba\xbe";
+      constexpr size_t MAGIC_LEN = sizeof(RBD_CLONE_MAGIC) - 1;
+      if (image_size >= MAGIC_LEN) {
+        bufferlist header_bl;
+        r = api::Io<I>::read(*ictx, 0, MAGIC_LEN,
+                             io::ReadResult{&header_bl}, 0);
+        if (r < 0) {
+          lderr(cct) << "failed to probe clone header: " << cpp_strerror(r)
+                     << dendl;
+          return r;
+        }
+        if (header_bl.length() >= MAGIC_LEN) {
+          char magic[MAGIC_LEN];
+          header_bl.begin().copy(MAGIC_LEN, magic);
+          if (memcmp(magic, RBD_CLONE_MAGIC, MAGIC_LEN) == 0) {
+            lderr(cct) << "cannot enable folded mirroring on a LUKS-formatted "
+                       << "clone" << dendl;
+            return -EOPNOTSUPP;
+          }
         }
       }
     }
@@ -510,7 +650,8 @@ int Mirror<I>::image_enable(I *ictx, mirror_image_mode_t mode,
 
   C_SaferCond ctx;
   auto req = mirror::EnableRequest<ImageCtx>::create(
-    ictx, static_cast<cls::rbd::MirrorImageMode>(mode), "", false, &ctx);
+    ictx, static_cast<cls::rbd::MirrorImageMode>(mode), "", false, &ctx,
+    static_cast<uint32_t>(flags));
   req->send();
 
   r = ctx.wait();
@@ -632,7 +773,24 @@ int Mirror<I>::image_disable(I *ictx, bool force) {
       cls::rbd::MirrorImage child_mirror_image_internal;
       r = cls_client::mirror_image_get(&child_io_ctx, child_image.image_id,
                                        &child_mirror_image_internal);
-      if (r != -ENOENT) {
+      if (r == -ENOENT) {
+        continue;
+      } else if (r < 0) {
+        // fail closed: a lookup error is not proof of independence
+        rollback = true;
+        lderr(cct) << "failed to retrieve mirroring state for child image: "
+                   << cpp_strerror(r) << dendl;
+        return r;
+      } else if ((child_mirror_image_internal.flags &
+                    cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN) != 0 &&
+                  child_mirror_image_internal.mode ==
+                    cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT) {
+        // folded snapshot mirroring does not depend on the parent
+        // being mirrored; allow the parent disable to proceed
+        ldout(cct, 10) << "ignoring folded snapshot-mirrored child image "
+                       << child_image.image_id << dendl;
+        continue;
+      } else {
         rollback = true;
         lderr(cct) << "mirroring is enabled on one or more children "
                    << dendl;
@@ -868,32 +1026,27 @@ int Mirror<I>::image_resync(I *ictx) {
 }
 
 template <typename I>
+int Mirror<I>::image_get_info(I *ictx, mirror_image_info2_t *mirror_image_info) {
+  C_SaferCond ctx;
+  image_get_info(ictx, mirror_image_info, &ctx);
+
+  int r = ctx.wait();
+  if (r < 0) {
+    return r;
+  }
+  return 0;
+}
+
+template <typename I>
+void Mirror<I>::image_get_info(I *ictx, mirror_image_info2_t *mirror_image_info,
+                               Context *on_finish) {
+  image_get_info_impl(ictx, mirror_image_info, on_finish);
+}
+
+template <typename I>
 void Mirror<I>::image_get_info(I *ictx, mirror_image_info_t *mirror_image_info,
                                Context *on_finish) {
-  CephContext *cct = ictx->cct;
-  ldout(cct, 20) << "ictx=" << ictx << dendl;
-
-  auto on_refresh = new LambdaContext(
-    [ictx, mirror_image_info, on_finish](int r) {
-      if (r < 0) {
-        lderr(ictx->cct) << "refresh failed: " << cpp_strerror(r) << dendl;
-        on_finish->complete(r);
-        return;
-      }
-
-      auto ctx = new C_ImageGetInfo(mirror_image_info, on_finish);
-      auto req = mirror::GetInfoRequest<I>::create(*ictx, &ctx->mirror_image,
-                                                   &ctx->promotion_state,
-                                                   &ctx->primary_mirror_uuid,
-                                                   ctx);
-      req->send();
-    });
-
-  if (ictx->state->is_refresh_required()) {
-    ictx->state->refresh(on_refresh);
-  } else {
-    on_refresh->complete(0);
-  }
+  image_get_info_impl(ictx, mirror_image_info, on_finish);
 }
 
 template <typename I>
@@ -918,7 +1071,7 @@ void Mirror<I>::image_get_info(librados::IoCtx& io_ctx,
   ldout(cct, 20) << "pool_id=" << io_ctx.get_id() << ", image_id=" << image_id
                  << dendl;
 
-  auto ctx = new C_ImageGetInfo(mirror_image_info, on_finish);
+  auto ctx = new C_ImageGetInfo<mirror_image_info_t>(mirror_image_info, on_finish);
   auto req = mirror::GetInfoRequest<I>::create(io_ctx, op_work_queue, image_id,
                                                &ctx->mirror_image,
                                                &ctx->promotion_state,

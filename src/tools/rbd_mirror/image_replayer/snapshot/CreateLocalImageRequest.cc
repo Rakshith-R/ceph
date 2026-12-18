@@ -31,6 +31,26 @@ using librbd::util::create_rados_callback;
 
 template <typename I>
 void CreateLocalImageRequest<I>::send() {
+  if ((m_state_builder->remote_mirror_flags &
+         cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN) != 0) {
+    librados::Rados rados(m_local_io_ctx);
+    int8_t require_osd_release;
+    int r = rados.get_min_compatible_osd(&require_osd_release);
+    if (r < 0) {
+      derr << "failed to retrieve min OSD release: " << cpp_strerror(r)
+           << dendl;
+      this->finish(r);
+      return;
+    }
+    if (require_osd_release < CEPH_RELEASE_VAMPIRE) {
+      derr << "cannot create a folded destination: all local OSDs must "
+           << "support mirror image policy flags (upgrade the cluster "
+           << "first)" << dendl;
+      this->finish(-ENOSYS);
+      return;
+    }
+  }
+
   disable_mirror_image();
 }
 
@@ -49,6 +69,7 @@ void CreateLocalImageRequest<I>::disable_mirror_image() {
   cls::rbd::MirrorImage mirror_image{
     cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT, m_global_image_id,
     cls::rbd::MIRROR_IMAGE_STATE_DISABLING};
+  mirror_image.flags = m_state_builder->remote_mirror_flags;
   librados::ObjectWriteOperation op;
   librbd::cls_client::mirror_image_set(&op, m_state_builder->local_image_id,
                                        mirror_image);
@@ -120,6 +141,7 @@ void CreateLocalImageRequest<I>::add_mirror_image() {
   cls::rbd::MirrorImage mirror_image{
     cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT, m_global_image_id,
     cls::rbd::MIRROR_IMAGE_STATE_CREATING};
+  mirror_image.flags = m_state_builder->remote_mirror_flags;
   librados::ObjectWriteOperation op;
   librbd::cls_client::mirror_image_set(&op, m_state_builder->local_image_id,
                                        mirror_image);
@@ -143,6 +165,7 @@ void CreateLocalImageRequest<I>::handle_add_mirror_image(int r) {
     return;
   }
 
+  m_state_builder->local_mirror_flags = m_state_builder->remote_mirror_flags;
   create_local_image();
 }
 
@@ -158,11 +181,14 @@ void CreateLocalImageRequest<I>::create_local_image() {
   auto ctx = create_context_callback<
     CreateLocalImageRequest<I>,
     &CreateLocalImageRequest<I>::handle_create_local_image>(this);
+  const bool flatten =
+    (m_state_builder->remote_mirror_flags &
+       cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN) != 0;
   auto request = CreateImageRequest<I>::create(
     m_threads, m_local_io_ctx, m_global_image_id,
     m_state_builder->remote_mirror_uuid, image_name,
     m_state_builder->local_image_id, m_remote_image_ctx,
-    m_pool_meta_cache, cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT, ctx);
+    m_pool_meta_cache, cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT, ctx, flatten);
   request->send();
 }
 template <typename I>

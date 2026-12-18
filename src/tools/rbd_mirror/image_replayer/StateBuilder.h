@@ -92,6 +92,16 @@ public:
     librbd::mirror::PROMOTION_STATE_UNKNOWN;
   ImageCtxT* remote_image_ctx = nullptr;
 
+  // MirrorImage policy flags captured during remote/local image
+  // preparation. The remote policy is authoritative for folded
+  // snapshot mirroring.
+  uint32_t remote_mirror_flags = 0;
+  uint32_t local_mirror_flags = 0;
+
+  // operator-facing description for a fatal replay preparation error;
+  // empty when no error is pending
+  std::string replay_error_description;
+
 protected:
   image_sync::SyncPointHandler* m_sync_point_handler = nullptr;
 

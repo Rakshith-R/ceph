@@ -92,7 +92,7 @@ static int do_show_info(librados::IoCtx &io_ctx, librbd::Image& image,
   uint8_t old_format;
   uint64_t overlap, features, flags, snap_limit;
   bool snap_protected = false;
-  librbd::mirror_image_info_t mirror_image;
+  librbd::mirror_image_info2_t mirror_image{};
   librbd::mirror_image_mode_t mirror_mode = RBD_MIRROR_IMAGE_MODE_JOURNAL;
   std::vector<librbd::snap_info_t> snaps;
   int r;
@@ -162,7 +162,7 @@ static int do_show_info(librados::IoCtx &io_ctx, librbd::Image& image,
   }
 
   mirror_image.state = RBD_MIRROR_IMAGE_DISABLED;
-  r = image.mirror_image_get_info(&mirror_image, sizeof(mirror_image));
+  r = image.mirror_image_get_info2(&mirror_image, sizeof(mirror_image));
   if (r < 0) {
     return r;
   }
@@ -371,6 +371,8 @@ static int do_show_info(librados::IoCtx &io_ctx, librbd::Image& image,
 
   if (features & RBD_FEATURE_JOURNALING ||
       mirror_image.state != RBD_MIRROR_IMAGE_DISABLED) {
+    bool flatten_enabled =
+      (mirror_image.flags & RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN) != 0;
     if (f) {
       f->open_object_section("mirroring");
       f->dump_string("mode",
@@ -380,6 +382,7 @@ static int do_show_info(librados::IoCtx &io_ctx, librbd::Image& image,
       if (mirror_image.state != RBD_MIRROR_IMAGE_DISABLED) {
         f->dump_string("global_id", mirror_image.global_id);
         f->dump_bool("primary", mirror_image.primary);
+        f->dump_bool("flatten", flatten_enabled);
       }
       f->close_section();
     } else {
@@ -391,7 +394,9 @@ static int do_show_info(librados::IoCtx &io_ctx, librbd::Image& image,
                   << "\tmirroring global id: " << mirror_image.global_id
                   << std::endl
                   << "\tmirroring primary: "
-                  << (mirror_image.primary ? "true" : "false") <<std::endl;
+                  << (mirror_image.primary ? "true" : "false") << std::endl
+                  << "\tmirroring flatten: "
+                  << (flatten_enabled ? "true" : "false") << std::endl;
       }
     }
   }

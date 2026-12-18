@@ -103,6 +103,11 @@ void BootstrapRequest<I>::cancel() {
 }
 
 template <typename I>
+std::string BootstrapRequest<I>::get_error_description() const {
+  return m_error_description;
+}
+
+template <typename I>
 std::string BootstrapRequest<I>::get_local_image_name() const {
   std::unique_lock locker{m_lock};
   return m_local_image_name;
@@ -329,6 +334,10 @@ void BootstrapRequest<I>::handle_prepare_replay(int r) {
 
   if (r < 0) {
     derr << "failed to prepare local replay: " << cpp_strerror(r) << dendl;
+    if (*m_state_builder != nullptr &&
+        !(*m_state_builder)->replay_error_description.empty()) {
+      m_error_description = (*m_state_builder)->replay_error_description;
+    }
     m_ret_val = r;
     close_remote_image();
     return;

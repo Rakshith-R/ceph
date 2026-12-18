@@ -20,6 +20,7 @@
 #include "librbd/deep_copy/Handler.h"
 #include "librbd/deep_copy/ImageCopyRequest.h"
 #include "librbd/deep_copy/SnapshotCopyRequest.h"
+#include "librbd/image/RefreshParentRequest.h"
 #include "librbd/mirror/ImageStateUpdateRequest.h"
 #include "librbd/mirror/snapshot/CreateNonPrimaryRequest.h"
 #include "librbd/mirror/snapshot/GetImageStateRequest.h"
@@ -182,6 +183,14 @@ void Replayer<I>::init(Context* on_finish) {
     std::shared_lock image_locker{local_image_ctx->image_lock};
     m_image_spec = image_replayer::util::compute_image_spec(
       local_image_ctx->md_ctx, local_image_ctx->name);
+  }
+
+  if (is_flatten_requested()) {
+    // keep the remote parent open across remote refreshes while snapshots
+    // still reference it, even if the source clone is flattened mid-sync
+    auto remote_image_ctx = m_state_builder->remote_image_ctx;
+    std::unique_lock image_locker{remote_image_ctx->image_lock};
+    remote_image_ctx->keep_snapshot_parent = true;
   }
 
   {
@@ -885,7 +894,7 @@ void Replayer<I>::copy_snapshots() {
   auto req = librbd::deep_copy::SnapshotCopyRequest<I>::create(
     m_state_builder->remote_image_ctx, m_state_builder->local_image_ctx,
     m_remote_snap_id_start, m_remote_snap_id_end, m_local_snap_id_start,
-    false, m_threads->work_queue, &m_local_mirror_snap_ns.snap_seqs,
+    is_flatten_requested(), m_threads->work_queue, &m_local_mirror_snap_ns.snap_seqs,
     ctx);
   req->send();
 }
@@ -1094,8 +1103,72 @@ void Replayer<I>::handle_update_mirror_image_state(int r) {
 }
 
 template <typename I>
+bool Replayer<I>::is_flatten_requested() const {
+  return (m_state_builder->remote_mirror_flags &
+            cls::rbd::MIRROR_IMAGE_FLAG_FLATTEN) != 0;
+}
+
+template <typename I>
 void Replayer<I>::request_sync() {
-  if (m_remote_mirror_snap_ns.clean_since_snap_id == m_remote_snap_id_start) {
+  if (is_flatten_requested()) {
+    auto remote_image_ctx = m_state_builder->remote_image_ctx;
+    std::shared_lock remote_image_locker{remote_image_ctx->image_lock};
+    if (remote_image_ctx->parent == nullptr) {
+      librbd::ParentImageInfo parent_md;
+      for (auto& [snap_id, _] : m_local_mirror_snap_ns.snap_seqs) {
+        if (snap_id <= m_remote_snap_id_start) {
+          continue;
+        }
+        auto snap_it = remote_image_ctx->snap_info.find(snap_id);
+        if (snap_it != remote_image_ctx->snap_info.end() &&
+            snap_it->second.parent.overlap > 0) {
+          parent_md = snap_it->second.parent;
+          break;
+        }
+      }
+      if (parent_md.overlap > 0) {
+        if (parent_md.spec.pool_id < 0) {
+          derr << "cannot fold snapshot with parent overlap without parent spec"
+               << dendl;
+          remote_image_locker.unlock();
+          handle_replay_complete(
+            -EOPNOTSUPP,
+            "source snapshot has parent overlap without parent spec");
+          return;
+        }
+        remote_image_locker.unlock();
+        dout(10) << "opening remote parent for pending folded snapshot"
+                 << dendl;
+        auto ctx = create_context_callback<
+          Replayer<I>, &Replayer<I>::handle_open_remote_parent>(this);
+        m_refresh_parent = librbd::image::RefreshParentRequest<I>::create(
+          *remote_image_ctx, parent_md, {}, ctx);
+        m_refresh_parent->send();
+        return;
+      }
+    }
+  }
+
+  bool skip_sync =
+    (m_remote_mirror_snap_ns.clean_since_snap_id == m_remote_snap_id_start);
+  if (skip_sync && is_flatten_requested()) {
+    if (m_remote_snap_id_start == 0) {
+      skip_sync = false;
+    } else {
+      auto remote_image_ctx = m_state_builder->remote_image_ctx;
+      std::shared_lock remote_image_locker{remote_image_ctx->image_lock};
+      uint64_t start_overlap = 0;
+      uint64_t end_overlap = 0;
+      if (remote_image_ctx->get_parent_overlap(m_remote_snap_id_start,
+                                               &start_overlap) < 0 ||
+          remote_image_ctx->get_parent_overlap(m_remote_snap_id_end,
+                                               &end_overlap) < 0 ||
+          start_overlap > end_overlap) {
+        skip_sync = false;
+      }
+    }
+  }
+  if (skip_sync) {
     dout(10) << "skipping unnecessary image copy: "
              << "remote_snap_id_start=" << m_remote_snap_id_start << ", "
              << "remote_mirror_snap_ns=" << m_remote_mirror_snap_ns << dendl;
@@ -1114,6 +1187,46 @@ void Replayer<I>::request_sync() {
       Replayer<I>, &Replayer<I>::handle_request_sync>(this));
   m_instance_watcher->notify_sync_request(m_state_builder->local_image_ctx->id,
                                           ctx);
+}
+
+template <typename I>
+void Replayer<I>::handle_open_remote_parent(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r < 0) {
+    derr << "failed to open remote parent for folded snapshot: "
+         << cpp_strerror(r) << dendl;
+    auto ctx = new LambdaContext([this, r](int) {
+      delete m_refresh_parent;
+      m_refresh_parent = nullptr;
+      handle_replay_complete(r, "failed to open remote parent");
+    });
+    m_refresh_parent->finalize(ctx);
+    return;
+  }
+
+  {
+    std::unique_lock image_locker{
+      m_state_builder->remote_image_ctx->image_lock};
+    m_refresh_parent->apply();
+  }
+  auto ctx = create_context_callback<
+    Replayer<I>, &Replayer<I>::handle_finalize_remote_parent>(this);
+  m_refresh_parent->finalize(ctx);
+}
+
+template <typename I>
+void Replayer<I>::handle_finalize_remote_parent(int r) {
+  dout(10) << "r=" << r << dendl;
+  delete m_refresh_parent;
+  m_refresh_parent = nullptr;
+  if (r < 0) {
+    derr << "failed to finalize remote parent refresh: " << cpp_strerror(r)
+         << dendl;
+    handle_replay_complete(r, "failed to open remote parent");
+    return;
+  }
+  request_sync();
 }
 
 template <typename I>
@@ -1155,10 +1268,14 @@ void Replayer<I>::copy_image() {
     Replayer<I>, &Replayer<I>::handle_copy_image>(this);
   auto req = librbd::deep_copy::ImageCopyRequest<I>::create(
     m_state_builder->remote_image_ctx,  m_state_builder->local_image_ctx,
-    m_remote_snap_id_start, m_remote_snap_id_end, m_local_snap_id_start, false,
+    m_remote_snap_id_start, m_remote_snap_id_end, m_local_snap_id_start,
+    is_flatten_requested(),
+    // last_copied_object_number persists a contiguous completed
+    // object count, while ImageCopyRequest expects the last completed
+    // zero-based object index
     (m_local_mirror_snap_ns.last_copied_object_number > 0 ?
       librbd::deep_copy::ObjectNumber{
-        m_local_mirror_snap_ns.last_copied_object_number} :
+        m_local_mirror_snap_ns.last_copied_object_number - 1} :
       librbd::deep_copy::ObjectNumber{}),
     m_local_mirror_snap_ns.snap_seqs, m_deep_copy_handler, ctx);
   req->send();

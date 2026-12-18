@@ -72,7 +72,8 @@ struct CreateImageRequest<librbd::MockTestImageCtx> {
                                     librbd::MockTestImageCtx *remote_image_ctx,
                                     PoolMetaCache* pool_meta_cache,
                                     cls::rbd::MirrorImageMode mirror_image_mode,
-                                    Context *on_finish) {
+                                    Context *on_finish,
+                                    bool flatten = false) {
     ceph_assert(s_instance != nullptr);
     s_instance->on_finish = on_finish;
     s_instance->construct(local_image_id);
@@ -100,6 +101,8 @@ template<>
 struct StateBuilder<librbd::MockTestImageCtx> {
   std::string local_image_id;
   std::string remote_mirror_uuid;
+  uint32_t remote_mirror_flags = 0;
+  uint32_t local_mirror_flags = 0;
 };
 
 } // namespace snapshot

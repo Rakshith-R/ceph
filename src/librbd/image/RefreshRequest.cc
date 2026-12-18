@@ -841,7 +841,12 @@ void RefreshRequest<I>::send_v2_refresh_parent() {
     ParentImageInfo parent_md;
     MigrationInfo migration_info;
     int r = get_parent_info(m_image_ctx.snap_id, &parent_md, &migration_info);
-    if (!m_skip_open_parent_image && (r < 0 ||
+    if (!m_skip_open_parent_image && r >= 0 &&
+        is_snapshot_parent_kept(parent_md, migration_info)) {
+      ldout(m_image_ctx.cct, 10) << this << " " << __func__ << ": "
+                                 << "keeping parent referenced by snapshot"
+                                 << dendl;
+    } else if (!m_skip_open_parent_image && (r < 0 ||
         RefreshParentRequest<I>::is_refresh_required(m_image_ctx, parent_md,
                                                      migration_info))) {
       CephContext *cct = m_image_ctx.cct;
@@ -1498,6 +1503,29 @@ int RefreshRequest<I>::get_parent_info(uint64_t snap_id,
     }
   }
   return -ENOENT;
+}
+
+template <typename I>
+bool RefreshRequest<I>::is_snapshot_parent_kept(
+    const ParentImageInfo &parent_md,
+    const MigrationInfo &migration_info) const {
+  // caller holds image_lock
+  auto parent = m_image_ctx.parent;
+  if (!m_image_ctx.keep_snapshot_parent || parent == nullptr ||
+      m_image_ctx.snap_id != CEPH_NOSNAP || !migration_info.empty() ||
+      parent_md.overlap > 0) {
+    return false;
+  }
+  for (auto& snap_parent : m_snap_parents) {
+    if (snap_parent.overlap > 0 &&
+        snap_parent.spec.pool_id == parent->md_ctx.get_id() &&
+        snap_parent.spec.pool_namespace == parent->md_ctx.get_namespace() &&
+        snap_parent.spec.image_id == parent->id &&
+        snap_parent.spec.snap_id == parent->snap_id) {
+      return true;
+    }
+  }
+  return false;
 }
 
 template <typename I>

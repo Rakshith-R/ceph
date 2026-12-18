@@ -79,6 +79,7 @@ private:
 
   void load_local_image_meta();
   void handle_load_local_image_meta(int r);
+  int check_folded_destination();
 
 };
 

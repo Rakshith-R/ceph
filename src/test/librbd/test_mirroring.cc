@@ -282,6 +282,35 @@ public:
     ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_DISABLED));
   }
 
+  void create_parent_and_clone(const std::string &parent_name,
+                               const std::string &clone_name,
+                               uint64_t features) {
+    int order = 20;
+    ASSERT_EQ(0, m_rbd.create2(m_ioctx, parent_name.c_str(), 4096, features,
+                               &order));
+
+    librbd::Image parent;
+    ASSERT_EQ(0, m_rbd.open(m_ioctx, parent, parent_name.c_str()));
+    ASSERT_EQ(0, parent.snap_create("snap"));
+    ASSERT_EQ(0, parent.snap_protect("snap"));
+    ASSERT_EQ(0, parent.close());
+
+    ASSERT_EQ(0, m_rbd.clone(m_ioctx, parent_name.c_str(), "snap",
+                             m_ioctx, clone_name.c_str(), features, &order));
+  }
+
+  void remove_parent_and_clone(const std::string &parent_name,
+                               const std::string &clone_name) {
+    ASSERT_EQ(0, m_rbd.remove(m_ioctx, clone_name.c_str()));
+
+    librbd::Image parent;
+    ASSERT_EQ(0, m_rbd.open(m_ioctx, parent, parent_name.c_str()));
+    ASSERT_EQ(0, parent.snap_unprotect("snap"));
+    ASSERT_EQ(0, parent.snap_remove("snap"));
+    ASSERT_EQ(0, parent.close());
+    ASSERT_EQ(0, m_rbd.remove(m_ioctx, parent_name.c_str()));
+  }
+
   void setup_images_with_mirror_mode(rbd_mirror_mode_t mirror_mode,
                                         std::vector<uint64_t>& features_vec) {
 
@@ -1548,5 +1577,151 @@ TEST_F(TestMirroring, AioSnapshotCreate)
   }
 
   ASSERT_EQ(0, m_rbd.mirror_peer_site_remove(m_ioctx, peer_uuid));
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_DISABLED));
+}
+
+TEST_F(TestMirroring, EnableFlattenClone)
+{
+  REQUIRE_FORMAT_V2();
+  REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
+
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_IMAGE));
+
+  uint64_t features;
+  ASSERT_TRUE(get_features(&features));
+
+  std::string parent_name = get_temp_image_name();
+  std::string clone_name = get_temp_image_name();
+  // parent is deliberately not mirrored
+  create_parent_and_clone(parent_name, clone_name, features);
+
+  librbd::Image clone;
+  ASSERT_EQ(0, m_rbd.open(m_ioctx, clone, clone_name.c_str()));
+  ASSERT_EQ(0, clone.mirror_image_enable3(RBD_MIRROR_IMAGE_MODE_SNAPSHOT,
+                                          RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN));
+
+  librbd::mirror_image_info2_t info;
+  ASSERT_EQ(0, clone.mirror_image_get_info2(&info, sizeof(info)));
+  ASSERT_EQ(RBD_MIRROR_IMAGE_ENABLED, info.state);
+  ASSERT_EQ(static_cast<uint64_t>(RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN),
+            info.flags);
+
+  // re-enabling with the same flags is a plain success
+  ASSERT_EQ(0, clone.mirror_image_enable3(RBD_MIRROR_IMAGE_MODE_SNAPSHOT,
+                                          RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN));
+
+  ASSERT_EQ(0, clone.close());
+  remove_parent_and_clone(parent_name, clone_name);
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_DISABLED));
+}
+
+TEST_F(TestMirroring, EnableFlattenInvalid)
+{
+  REQUIRE_FORMAT_V2();
+  REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
+
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_IMAGE));
+
+  uint64_t features;
+  ASSERT_TRUE(get_features(&features));
+
+  std::string parent_name = get_temp_image_name();
+  std::string clone_name = get_temp_image_name();
+  create_parent_and_clone(parent_name, clone_name, features);
+
+  librbd::Image clone;
+  ASSERT_EQ(0, m_rbd.open(m_ioctx, clone, clone_name.c_str()));
+
+  // unknown flag bit
+  ASSERT_EQ(-EINVAL, clone.mirror_image_enable3(RBD_MIRROR_IMAGE_MODE_SNAPSHOT,
+                                                1ULL << 31));
+  // the flatten policy requires snapshot mode
+  ASSERT_EQ(-EINVAL, clone.mirror_image_enable3(RBD_MIRROR_IMAGE_MODE_JOURNAL,
+                                                RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN));
+  ASSERT_EQ(0, clone.close());
+
+  // the flatten policy requires a clone
+  std::string image_name = get_temp_image_name();
+  int order = 20;
+  ASSERT_EQ(0, m_rbd.create2(m_ioctx, image_name.c_str(), 4096, features,
+                             &order));
+  librbd::Image image;
+  ASSERT_EQ(0, m_rbd.open(m_ioctx, image, image_name.c_str()));
+  ASSERT_EQ(-EINVAL, image.mirror_image_enable3(
+              RBD_MIRROR_IMAGE_MODE_SNAPSHOT,
+              RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN));
+  ASSERT_EQ(0, image.close());
+  ASSERT_EQ(0, m_rbd.remove(m_ioctx, image_name.c_str()));
+
+  remove_parent_and_clone(parent_name, clone_name);
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_DISABLED));
+}
+
+TEST_F(TestMirroring, EnableFlattenFlagsImmutable)
+{
+  REQUIRE_FORMAT_V2();
+  REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
+
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_IMAGE));
+
+  uint64_t features;
+  ASSERT_TRUE(get_features(&features));
+
+  std::string parent_name = get_temp_image_name();
+  std::string clone_name = get_temp_image_name();
+  create_parent_and_clone(parent_name, clone_name, features);
+
+  librbd::Image clone;
+  ASSERT_EQ(0, m_rbd.open(m_ioctx, clone, clone_name.c_str()));
+  ASSERT_EQ(0, clone.mirror_image_enable3(RBD_MIRROR_IMAGE_MODE_SNAPSHOT,
+                                          RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN));
+
+  // a no-flag re-enable is a no-op success; the stored policy is kept
+  ASSERT_EQ(0, clone.mirror_image_enable2(RBD_MIRROR_IMAGE_MODE_SNAPSHOT));
+
+  librbd::mirror_image_info2_t info;
+  ASSERT_EQ(0, clone.mirror_image_get_info2(&info, sizeof(info)));
+  ASSERT_EQ(static_cast<uint64_t>(RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN),
+            info.flags);
+
+  // re-enabling with the same flags is a plain success
+  ASSERT_EQ(0, clone.mirror_image_enable3(RBD_MIRROR_IMAGE_MODE_SNAPSHOT,
+                                          RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN));
+
+  ASSERT_EQ(0, clone.close());
+  remove_parent_and_clone(parent_name, clone_name);
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_DISABLED));
+}
+
+TEST_F(TestMirroring, DisableParentWithFoldedChild)
+{
+  REQUIRE_FORMAT_V2();
+  REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
+
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_IMAGE));
+
+  uint64_t features;
+  ASSERT_TRUE(get_features(&features));
+
+  std::string parent_name = get_temp_image_name();
+  std::string clone_name = get_temp_image_name();
+  create_parent_and_clone(parent_name, clone_name, features);
+
+  librbd::Image parent;
+  ASSERT_EQ(0, m_rbd.open(m_ioctx, parent, parent_name.c_str()));
+  ASSERT_EQ(0, parent.mirror_image_enable2(RBD_MIRROR_IMAGE_MODE_SNAPSHOT));
+
+  librbd::Image clone;
+  ASSERT_EQ(0, m_rbd.open(m_ioctx, clone, clone_name.c_str()));
+  ASSERT_EQ(0, clone.mirror_image_enable3(RBD_MIRROR_IMAGE_MODE_SNAPSHOT,
+                                          RBD_MIRROR_IMAGE_ENABLE_FLAG_FLATTEN));
+  ASSERT_EQ(0, clone.close());
+
+  // the folded child does not depend on the parent being mirrored,
+  // so disabling mirroring on the parent succeeds
+  ASSERT_EQ(0, parent.mirror_image_disable(false));
+  ASSERT_EQ(0, parent.close());
+
+  remove_parent_and_clone(parent_name, clone_name);
   ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_DISABLED));
 }

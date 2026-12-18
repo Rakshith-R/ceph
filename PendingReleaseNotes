@@ -58,6 +58,22 @@
   ``lockers`` field rather than the truth value of the returned object
   to determine whether any clients hold the lock.
 
+* RBD: Snapshot-based mirroring can now mirror a clone as a standalone image
+  on the secondary with its parent data folded in, using
+  ``rbd mirror image enable <image> snapshot --flatten``. New APIs:
+  ``rbd_mirror_image_enable3()`` / ``rbd_mirror_image_get_info2()`` (C),
+  ``Image::mirror_image_enable3()`` / ``Image::mirror_image_get_info2()``
+  (C++), ``Image.mirror_image_enable(mode, flags)`` /
+  ``Image.mirror_image_get_info2()`` (Python). Enabling requires
+  ``require-osd-release`` Vampire or later. Clients and peer rbd-mirror
+  daemons older than Vampire fail with ``-EBADMSG`` when reading the
+  mirroring record of a folded image. ``--flatten`` is rejected for
+  non-clone images and for LUKS-encrypted clones. ``rbd deep cp --flatten``
+  and image migration with flatten now fail with ``-EOPNOTSUPP`` instead
+  of silently producing destination snapshots without parent data when
+  the source HEAD has no parent but an older snapshot in the copied range
+  still overlaps the parent.
+
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
