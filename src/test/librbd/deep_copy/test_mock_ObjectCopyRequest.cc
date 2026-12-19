@@ -225,6 +225,20 @@ public:
         }));
   }
 
+  void expect_list_snaps(librbd::MockTestImageCtx &mock_image_ctx,
+                         const io::SnapshotDelta &snapshot_delta) {
+    EXPECT_CALL(*mock_image_ctx.io_image_dispatcher, send(IsListSnaps()))
+      .WillOnce(Invoke(
+        [snapshot_delta](io::ImageDispatchSpec* spec) {
+          auto req = std::get_if<io::ImageDispatchSpec::ListSnaps>(
+            &spec->request);
+          ceph_assert(req != nullptr);
+          *req->snapshot_delta = snapshot_delta;
+          spec->dispatch_result = io::DISPATCH_RESULT_COMPLETE;
+          spec->aio_comp->set_request_count(0);
+        }));
+  }
+
   void expect_get_object_name(librbd::MockTestImageCtx &mock_image_ctx) {
     EXPECT_CALL(mock_image_ctx, get_object_name(0))
                   .WillOnce(Return(mock_image_ctx.image_ctx->get_object_name(0)));
@@ -1099,6 +1113,120 @@ TEST_F(TestMockDeepCopyObjectCopyRequest, SkipSnapList) {
                            m_dst_snap_ids[1],
                            is_fast_diff(mock_dst_image_ctx) ?
                              OBJECT_EXISTS_CLEAN : OBJECT_EXISTS, 0);
+
+  request->send();
+  ASSERT_EQ(0, ctx.wait());
+}
+
+TEST_F(TestMockDeepCopyObjectCopyRequest, FlattenParentReadENOENT) {
+  uint64_t object_size = 1ULL << m_src_image_ctx->order;
+
+  ASSERT_EQ(0, create_snap("snap1"));
+
+  librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
+  mock_src_image_ctx.parent = &mock_src_image_ctx;
+  librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+
+  librbd::MockExclusiveLock mock_exclusive_lock;
+  prepare_exclusive_lock(mock_dst_image_ctx, mock_exclusive_lock);
+
+  librbd::MockObjectMap mock_object_map;
+  mock_dst_image_ctx.object_map = &mock_object_map;
+
+  expect_op_work_queue(mock_src_image_ctx);
+  expect_test_features(mock_dst_image_ctx);
+  expect_get_object_count(mock_dst_image_ctx);
+
+  EXPECT_CALL(mock_src_image_ctx, get_parent_overlap(m_src_snap_ids[0], _))
+    .WillRepeatedly(DoAll(::testing::SetArgPointee<1>(object_size), Return(0)));
+  EXPECT_CALL(mock_src_image_ctx, prune_parent_extents(_, _, _, _))
+    .WillRepeatedly(Invoke(
+      [](io::Extents& extents, io::ImageArea, uint64_t raw_overlap, bool) {
+        io::util::prune_extents(extents, raw_overlap);
+        uint64_t bytes = 0;
+        for (auto [_, len] : extents) {
+          bytes += len;
+        }
+        return bytes;
+      }));
+
+  C_SaferCond ctx;
+  auto request = create_request(mock_src_image_ctx, mock_dst_image_ctx,
+                                0, m_src_snap_ids[0], 0,
+                                OBJECT_COPY_REQUEST_FLAG_FLATTEN, &ctx);
+
+  librados::MockTestMemIoCtxImpl &mock_dst_io_ctx(get_mock_io_ctx(
+    request->get_dst_io_ctx()));
+
+  InSequence seq;
+  expect_list_snaps(mock_src_image_ctx, 0);
+  expect_read(mock_src_image_ctx, m_src_snap_ids[0], 0, object_size, -ENOENT);
+
+  EXPECT_CALL(mock_object_map, aio_update(_, _, _, _, _, _, _, _))
+    .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_io_ctx, write(_, _, _, _, _))
+    .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_io_ctx, truncate(_, _, _))
+    .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_io_ctx, zero(_, _, _, _))
+    .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_io_ctx, remove(_, _))
+    .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_image_ctx, get_parent_overlap(m_dst_snap_ids[0], _))
+    .WillOnce(DoAll(::testing::SetArgPointee<1>(0), Return(0)));
+
+  request->send();
+  ASSERT_EQ(-ENOENT, ctx.wait());
+}
+
+TEST_F(TestMockDeepCopyObjectCopyRequest, IncrementalCloneWhiteout) {
+  ASSERT_EQ(0, create_snap("one"));
+  ASSERT_EQ(0, create_snap("two"));
+
+  uint64_t object_size = 1ULL << m_src_image_ctx->order;
+
+  librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
+  mock_src_image_ctx.parent = &mock_src_image_ctx;
+  librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+
+  librbd::MockExclusiveLock mock_exclusive_lock;
+  prepare_exclusive_lock(mock_dst_image_ctx, mock_exclusive_lock);
+
+  librbd::MockObjectMap mock_object_map;
+  mock_dst_image_ctx.object_map = &mock_object_map;
+
+  expect_op_work_queue(mock_src_image_ctx);
+  expect_test_features(mock_dst_image_ctx);
+  expect_get_object_count(mock_dst_image_ctx);
+
+  C_SaferCond ctx;
+  auto request = create_request(mock_src_image_ctx, mock_dst_image_ctx,
+                                m_src_snap_ids[0], m_src_snap_ids[1],
+                                m_dst_snap_ids[0], 0, &ctx);
+  librados::MockTestMemIoCtxImpl &mock_dst_io_ctx(get_mock_io_ctx(
+    request->get_dst_io_ctx()));
+
+  io::SnapshotDelta snapshot_delta;
+  snapshot_delta[{m_src_snap_ids[0], m_src_snap_ids[0]}].insert(
+    0, object_size, {io::SPARSE_EXTENT_STATE_DNE, object_size});
+  snapshot_delta[{m_src_snap_ids[1], m_src_snap_ids[1]}].insert(
+    0, object_size, {io::SPARSE_EXTENT_STATE_ZEROED, object_size});
+
+  InSequence seq;
+  expect_list_snaps(mock_src_image_ctx, snapshot_delta);
+  EXPECT_CALL(mock_dst_image_ctx, get_parent_overlap(m_dst_snap_ids[1], _))
+    .WillOnce(DoAll(::testing::SetArgPointee<1>(object_size), Return(0)));
+  EXPECT_CALL(mock_dst_image_ctx,
+              prune_parent_extents(_, _, object_size, false))
+    .WillOnce(Return(object_size));
+  expect_start_op(mock_exclusive_lock);
+  expect_update_object_map(mock_dst_image_ctx, mock_object_map,
+                           m_dst_snap_ids[1], OBJECT_EXISTS, 0);
+  expect_prepare_copyup(mock_dst_image_ctx);
+  expect_start_op(mock_exclusive_lock);
+  EXPECT_CALL(mock_dst_io_ctx, create(_, false, _)).WillOnce(DoDefault());
+  expect_truncate(mock_dst_io_ctx, 0, 0);
+  EXPECT_CALL(mock_dst_io_ctx, remove(_, _)).Times(0);
 
   request->send();
   ASSERT_EQ(0, ctx.wait());

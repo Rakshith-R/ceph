@@ -810,6 +810,10 @@ void ObjectListSnapsRequest<I>::handle_list_snaps(int r) {
   convert_snap_set(m_snap_set, &snap_set);
 
   bool initial_extents_written = false;
+  bool first_snap_processed = false;
+  bool first_snap_is_head = false;
+  bool first_snap_exists = false;
+  bool prev_exists = false;
 
   interval_set<uint64_t> object_interval;
   for (auto& object_extent : m_object_extents) {
@@ -827,6 +831,8 @@ void ObjectListSnapsRequest<I>::handle_list_snaps(int r) {
     } else if (end_snap_id > last_snap_id) {
       break;
     }
+
+    bool prev_exists_at_start = prev_exists;
 
     interval_set<uint64_t> diff;
     uint64_t end_size;
@@ -899,7 +905,14 @@ void ObjectListSnapsRequest<I>::handle_list_snaps(int r) {
       initial_extents_written = true;
     }
 
+    if (start_snap_id == 0) {
+      first_snap_processed = true;
+      first_snap_is_head = (end_snap_id == CEPH_NOSNAP);
+      first_snap_exists = exists;
+    }
+
     prev_end_size = end_size;
+    prev_exists = exists;
     start_snap_id = end_snap_id;
 
     if (end_snap_id <= first_snap_id) {
@@ -919,6 +932,19 @@ void ObjectListSnapsRequest<I>::handle_list_snaps(int r) {
       zero_interval.union_of(diff_interval);
     }
 
+    if ((m_list_snaps_flags & LIST_SNAPS_FLAG_EMIT_WHITEOUT_EXTENTS) != 0 &&
+        end_snap_id > first_snap_id && exists && !prev_exists_at_start &&
+        end_size == 0) {
+      // absent -> zero-length whiteout: no size delta, but clone
+      // destinations must write a whiteout so the object stops inheriting
+      // parent data
+      for (auto& interval : object_interval) {
+        snapshot_delta[{end_snap_id, end_snap_id}].insert(
+          interval.first, interval.second,
+          SparseExtent(SPARSE_EXTENT_STATE_ZEROED, interval.second));
+      }
+    }
+
     if ((m_list_snaps_flags & LIST_SNAPS_FLAG_IGNORE_ZEROED_EXTENTS) == 0) {
       for (auto& interval : zero_interval) {
         snapshot_delta[{end_snap_id, end_snap_id}].insert(
@@ -930,7 +956,18 @@ void ObjectListSnapsRequest<I>::handle_list_snaps(int r) {
 
   bool snapshot_delta_empty = snapshot_delta.empty();
   if (!initial_extents_written) {
-    zero_extent(first_snap_id, first_snap_id > 0);
+    bool dne = (first_snap_id > 0);
+
+    // A discard/truncate whiteout is a zero-length object, reported by
+    // calc_snap_set_diff() as exists=true/end_size=0. At a real snapshot
+    // exists=false means the object is genuinely absent (OSD whiteouts are
+    // HEAD-only), so flatten may read inherited parent extents. Keep the
+    // existing HEAD behavior: list_snaps cannot distinguish an OSD whiteout
+    // from a removed object at HEAD.
+    if (first_snap_processed && !first_snap_is_head) {
+      dne = !first_snap_exists;
+    }
+    zero_extent(first_snap_id, dne);
   }
   ldout(cct, 20) << "snapshot_delta=" << snapshot_delta << dendl;
 

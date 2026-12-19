@@ -2759,6 +2759,112 @@ TEST(SparseBufferlist, Merge) {
   EXPECT_EQ(expected_extents, extents);
 }
 
+TEST_F(TestMockIoObjectRequest, ListSnapsWhiteoutAtStartSnapshot) {
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+  mock_image_ctx.snaps = {2, 3, 4};
+
+  librados::snap_set_t snap_set;
+  snap_set.seq = 4;
+  librados::clone_info_t whiteout;
+  whiteout.cloneid = 2;
+  whiteout.snaps = {2};
+  whiteout.size = 0;
+  snap_set.clones.push_back(whiteout);
+  librados::clone_info_t data;
+  data.cloneid = 4;
+  data.snaps = {3, 4};
+  data.size = 4194304;
+  data.overlap = {{0, 4194304}};
+  snap_set.clones.push_back(data);
+
+  expect_list_snaps(mock_image_ctx, snap_set, 0);
+
+  SnapshotDelta snapshot_delta;
+  C_SaferCond ctx;
+  auto req = MockObjectListSnapsRequest::create(
+    &mock_image_ctx, 0, {{440320, 1024}}, {2, 3, 4}, 0, {},
+    &snapshot_delta, &ctx);
+  req->send();
+  ASSERT_EQ(0, ctx.wait());
+
+  SnapshotDelta expected;
+  expected[{2,2}].insert(
+    440320, 1024, {SPARSE_EXTENT_STATE_ZEROED, 1024});
+  expected[{3,4}].insert(
+    440320, 1024, {SPARSE_EXTENT_STATE_DATA, 1024});
+  ASSERT_EQ(expected, snapshot_delta);
+}
+
+TEST_F(TestMockIoObjectRequest, ListSnapsAbsentAtFirstSnapshot) {
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+  mock_image_ctx.snaps = {2, 3, 4};
+
+  librados::snap_set_t snap_set;
+  snap_set.seq = 4;
+  librados::clone_info_t data;
+  data.cloneid = 4;
+  data.snaps = {3, 4};
+  data.size = 4194304;
+  data.overlap = {{0, 4194304}};
+  snap_set.clones.push_back(data);
+
+  expect_list_snaps(mock_image_ctx, snap_set, 0);
+
+  SnapshotDelta snapshot_delta;
+  C_SaferCond ctx;
+  auto req = MockObjectListSnapsRequest::create(
+    &mock_image_ctx, 0, {{440320, 1024}}, {0, 2, 3, 4}, 0, {},
+    &snapshot_delta, &ctx);
+  req->send();
+  ASSERT_EQ(0, ctx.wait());
+
+  SnapshotDelta expected;
+  expected[{0,0}].insert(
+    440320, 1024, {SPARSE_EXTENT_STATE_DNE, 1024});
+  expected[{3,4}].insert(
+    440320, 1024, {SPARSE_EXTENT_STATE_DATA, 1024});
+  ASSERT_EQ(expected, snapshot_delta);
+}
+
+TEST_F(TestMockIoObjectRequest, ListSnapsWhiteoutAfterAbsent) {
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+  mock_image_ctx.snaps = {2, 3, 4};
+
+  librados::snap_set_t snap_set;
+  snap_set.seq = 4;
+  librados::clone_info_t whiteout;
+  whiteout.cloneid = CEPH_NOSNAP;
+  whiteout.snaps = {};
+  whiteout.size = 0;
+  snap_set.clones.push_back(whiteout);
+
+  expect_list_snaps(mock_image_ctx, snap_set, 0);
+
+  SnapshotDelta snapshot_delta;
+  C_SaferCond ctx;
+  auto req = MockObjectListSnapsRequest::create(
+    &mock_image_ctx, 0, {{440320, 1024}}, {2, 3, 4, CEPH_NOSNAP},
+    LIST_SNAPS_FLAG_EMIT_WHITEOUT_EXTENTS, {}, &snapshot_delta, &ctx);
+  req->send();
+  ASSERT_EQ(0, ctx.wait());
+
+  SnapshotDelta expected;
+  expected[{2,2}].insert(
+    440320, 1024, {SPARSE_EXTENT_STATE_DNE, 1024});
+  expected[{CEPH_NOSNAP,CEPH_NOSNAP}].insert(
+    440320, 1024, {SPARSE_EXTENT_STATE_ZEROED, 1024});
+  ASSERT_EQ(expected, snapshot_delta);
+}
+
 } // namespace io
 } // namespace librbd
 

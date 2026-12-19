@@ -101,7 +101,8 @@ void ObjectCopyRequest<I>::send_list_snaps() {
     }
   }
 
-  auto list_snaps_flags = io::LIST_SNAPS_FLAG_DISABLE_LIST_FROM_PARENT;
+  auto list_snaps_flags = io::LIST_SNAPS_FLAG_DISABLE_LIST_FROM_PARENT |
+                          io::LIST_SNAPS_FLAG_EMIT_WHITEOUT_EXTENTS;
 
   m_snapshot_delta.clear();
 
@@ -186,6 +187,14 @@ template <typename I>
 void ObjectCopyRequest<I>::handle_read(int r) {
   ldout(m_cct, 20) << "r=" << r << dendl;
 
+  if (r == -ENOENT && !m_read_snaps.empty()) {
+    auto& read_op = m_read_ops[*m_read_snaps.begin()];
+    if (read_op.allow_enoent) {
+      ldout(m_cct, 20) << "source object absent and parent has no data; "
+                       << "treating read as zeros" << dendl;
+      r = 0;
+    }
+  }
   if (r < 0) {
     lderr(m_cct) << "failed to read from source object: " << cpp_strerror(r)
                  << dendl;
@@ -314,8 +323,8 @@ void ObjectCopyRequest<I>::send_write_object() {
   auto& sparse_bufferlist = m_snapshot_sparse_bufferlist.begin()->second;
 
   m_src_image_ctx->image_lock.lock_shared();
-  bool hide_parent = (m_src_snap_id_start == 0 &&
-                      m_src_image_ctx->parent != nullptr);
+  // whiteouts must be preserved for both full and incremental copies
+  bool hide_parent = (m_src_image_ctx->parent != nullptr);
   m_src_image_ctx->image_lock.unlock_shared();
 
   // retrieve the destination snap context for the op
@@ -556,12 +565,13 @@ void ObjectCopyRequest<I>::compute_read_ops() {
       }
       m_src_image_ctx->prune_parent_extents(parent_extents, m_image_area,
                                             raw_overlap, false);
+      auto& read_op = m_read_ops[write_read_snap_ids];
+      read_op.allow_enoent = read_op.image_interval.empty();
       for (auto [image_offset, image_length] : parent_extents) {
         ldout(m_cct, 20) << "parent read op: "
                          << "snap_ids=" << write_read_snap_ids << " "
                          << image_offset << "~" << image_length << dendl;
-        m_read_ops[write_read_snap_ids].image_interval.union_insert(
-          image_offset, image_length);
+        read_op.image_interval.union_insert(image_offset, image_length);
       }
     }
   }
@@ -629,8 +639,8 @@ void ObjectCopyRequest<I>::compute_zero_ops() {
   ldout(m_cct, 20) << dendl;
 
   m_src_image_ctx->image_lock.lock_shared();
-  bool hide_parent = (m_src_snap_id_start == 0 &&
-                      m_src_image_ctx->parent != nullptr);
+  // whiteouts must be preserved for both full and incremental copies
+  bool hide_parent = (m_src_image_ctx->parent != nullptr);
   m_src_image_ctx->image_lock.unlock_shared();
 
   // ensure we have a zeroed interval for each snapshot
