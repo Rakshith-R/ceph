@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include "tools/rbd_mirror/image_deleter/TrashMoveRequest.h"
+#include "include/err.h"
 #include "include/rbd_types.h"
 #include "cls/rbd/cls_rbd_client.h"
 #include "common/Clock.h" // for ceph_clock_now()
@@ -384,11 +385,20 @@ template <typename I>
 void TrashMoveRequest<I>::remove_id_object() {
   dout(10) << dendl;
 
+  // the image name might have been recreated since it was looked up, so
+  // only remove the id object if it still belongs to the stale image
+  bufferlist bl;
+  encode(m_image_id, bl);
+
+  librados::ObjectWriteOperation op;
+  op.cmpext(0, bl, nullptr);
+  op.remove();
+
   auto aio_comp = create_rados_callback<
     TrashMoveRequest<I>,
     &TrashMoveRequest<I>::handle_remove_id_object>(this);
-  int r = m_io_ctx.aio_remove(librbd::util::id_obj_name(m_image_name),
-                              aio_comp);
+  int r = m_io_ctx.aio_operate(librbd::util::id_obj_name(m_image_name),
+                               aio_comp, &op);
   ceph_assert(r == 0);
   aio_comp->release();
 }
@@ -397,7 +407,11 @@ template <typename I>
 void TrashMoveRequest<I>::handle_remove_id_object(int r) {
   dout(10) << "r=" << r << dendl;
 
-  if (r < 0 && r != -ENOENT) {
+  if (r <= -MAX_ERRNO) {
+    // the id object no longer belongs to the stale image (or is gone)
+    dout(5) << "id object for image " << m_image_name
+            << " no longer references image id " << m_image_id << dendl;
+  } else if (r < 0 && r != -ENOENT) {
     derr << "failed to remove id object for image " << m_image_name << ": "
          << cpp_strerror(r) << dendl;
     finish(r);

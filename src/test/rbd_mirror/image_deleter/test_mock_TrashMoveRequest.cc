@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include "test/rbd_mirror/test_mock_fixture.h"
+#include "include/err.h"
 #include "librbd/ExclusiveLock.h"
 #include "librbd/ImageCtx.h"
 #include "librbd/ImageState.h"
@@ -337,9 +338,22 @@ public:
   }
 
   void expect_remove_id_object(const std::string& image_name, int r) {
-    EXPECT_CALL(get_mock_io_ctx(m_local_io_ctx),
-                remove(librbd::util::id_obj_name(image_name), _))
+    auto& mock_io_ctx = get_mock_io_ctx(m_local_io_ctx);
+    auto id_obj = librbd::util::id_obj_name(image_name);
+
+    EXPECT_CALL(mock_io_ctx, aio_operate(StrEq(id_obj), _, _, _, _, _))
+      .WillOnce(Invoke([this, &mock_io_ctx](auto&&... args) {
+                  int r = mock_io_ctx.do_aio_operate(
+                    decltype(args)(args)...);
+                  mock_io_ctx.aio_flush();
+                  return r;
+                }));
+    EXPECT_CALL(mock_io_ctx, cmpext(StrEq(id_obj), 0, _, _))
       .WillOnce(Return(r));
+    if (r == 0) {
+      EXPECT_CALL(mock_io_ctx, remove(StrEq(id_obj), _))
+        .WillOnce(Return(0));
+    }
   }
 
   void expect_dir_remove_image(const std::string& image_name,
@@ -1084,6 +1098,40 @@ TEST_F(TestMockImageDeleterTrashMoveRequest,
                                           &ctx);
   req->send();
   ASSERT_EQ(-EPERM, ctx.wait());
+}
+
+TEST_F(TestMockImageDeleterTrashMoveRequest,
+       StaleMissingHeaderRemoveIdObjectMismatch) {
+  InSequence seq;
+  expect_mirror_image_get_image_id("image id", 0);
+
+  MockGetMirrorInfoRequest mock_get_mirror_info_request;
+  expect_get_mirror_info(mock_get_mirror_info_request,
+                         {cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT,
+                          "global image id",
+                          cls::rbd::MIRROR_IMAGE_STATE_ENABLED},
+                         librbd::mirror::PROMOTION_STATE_NON_PRIMARY,
+                         "", -ENOENT, true);
+
+  expect_mirror_image_set("image id",
+                          {cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT,
+                           "global image id",
+                           cls::rbd::MIRROR_IMAGE_STATE_DISABLING}, 0);
+
+  expect_dir_get_name("image name", 0);
+  expect_remove_id_object("image name", -MAX_ERRNO);
+  expect_dir_remove_image("image name", "image id", 0);
+
+  MockImageRemoveRequest mock_image_remove_request;
+  expect_mirror_image_remove_request(mock_image_remove_request, 0);
+
+  C_SaferCond ctx;
+  auto req = MockTrashMoveRequest::create(m_local_io_ctx, "global image id",
+                                          false,
+                                          m_local_image_ctx->op_work_queue,
+                                          &ctx);
+  req->send();
+  ASSERT_EQ(0, ctx.wait());
 }
 
 TEST_F(TestMockImageDeleterTrashMoveRequest,
