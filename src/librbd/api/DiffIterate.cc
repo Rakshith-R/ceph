@@ -132,8 +132,9 @@ private:
 
         // ignore DNE object (and parent)
         if ((state == io::SPARSE_EXTENT_STATE_DNE) ||
-            (key == io::INITIAL_WRITE_READ_SNAP_IDS &&
-             state == io::SPARSE_EXTENT_STATE_ZEROED)) {
+            (state == io::SPARSE_EXTENT_STATE_ZEROED &&
+             (key == io::INITIAL_WRITE_READ_SNAP_IDS ||
+              key.first == m_from_snap_id))) {
           continue;
         }
 

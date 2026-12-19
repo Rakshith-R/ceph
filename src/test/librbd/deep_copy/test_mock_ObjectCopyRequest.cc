@@ -1104,5 +1104,64 @@ TEST_F(TestMockDeepCopyObjectCopyRequest, SkipSnapList) {
   ASSERT_EQ(0, ctx.wait());
 }
 
+TEST_F(TestMockDeepCopyObjectCopyRequest, FlattenParentReadENOENT) {
+  uint64_t object_size = 1ULL << m_src_image_ctx->order;
+
+  ASSERT_EQ(0, create_snap("snap1"));
+
+  librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
+  mock_src_image_ctx.parent = &mock_src_image_ctx;
+  librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+
+  librbd::MockExclusiveLock mock_exclusive_lock;
+  prepare_exclusive_lock(mock_dst_image_ctx, mock_exclusive_lock);
+
+  librbd::MockObjectMap mock_object_map;
+  mock_dst_image_ctx.object_map = &mock_object_map;
+
+  expect_op_work_queue(mock_src_image_ctx);
+  expect_test_features(mock_dst_image_ctx);
+  expect_get_object_count(mock_dst_image_ctx);
+
+  EXPECT_CALL(mock_src_image_ctx, get_parent_overlap(m_src_snap_ids[0], _))
+    .WillRepeatedly(DoAll(::testing::SetArgPointee<1>(object_size), Return(0)));
+  EXPECT_CALL(mock_src_image_ctx, prune_parent_extents(_, _, _, _))
+    .WillRepeatedly(Invoke(
+      [](io::Extents& extents, io::ImageArea, uint64_t raw_overlap, bool) {
+        io::util::prune_extents(extents, raw_overlap);
+        uint64_t bytes = 0;
+        for (auto [_, len] : extents) {
+          bytes += len;
+        }
+        return bytes;
+      }));
+
+  C_SaferCond ctx;
+  auto request = create_request(mock_src_image_ctx, mock_dst_image_ctx,
+                                0, m_src_snap_ids[0], 0,
+                                OBJECT_COPY_REQUEST_FLAG_FLATTEN, &ctx);
+
+  librados::MockTestMemIoCtxImpl &mock_dst_io_ctx(get_mock_io_ctx(
+    request->get_dst_io_ctx()));
+
+  InSequence seq;
+  expect_list_snaps(mock_src_image_ctx, 0);
+  expect_read(mock_src_image_ctx, m_src_snap_ids[0], 0, object_size, -ENOENT);
+
+  EXPECT_CALL(mock_object_map, aio_update(_, _, _, _, _, _, _, _))
+    .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_io_ctx, write(_, _, _, _, _))
+    .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_io_ctx, truncate(_, _, _))
+    .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_io_ctx, zero(_, _, _, _))
+    .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_io_ctx, remove(_, _))
+    .Times(::testing::AnyNumber());
+
+  request->send();
+  ASSERT_EQ(0, ctx.wait());
+}
+
 } // namespace deep_copy
 } // namespace librbd

@@ -101,7 +101,8 @@ void ObjectCopyRequest<I>::send_list_snaps() {
     }
   }
 
-  auto list_snaps_flags = io::LIST_SNAPS_FLAG_DISABLE_LIST_FROM_PARENT;
+  auto list_snaps_flags = io::LIST_SNAPS_FLAG_DISABLE_LIST_FROM_PARENT |
+                          io::LIST_SNAPS_FLAG_EMIT_WHITEOUT_EXTENTS;
 
   m_snapshot_delta.clear();
 
@@ -186,6 +187,14 @@ template <typename I>
 void ObjectCopyRequest<I>::handle_read(int r) {
   ldout(m_cct, 20) << "r=" << r << dendl;
 
+  if (r == -ENOENT && !m_read_snaps.empty()) {
+    auto& read_op = m_read_ops[*m_read_snaps.begin()];
+    if (read_op.allow_enoent) {
+      ldout(m_cct, 20) << "source object absent and parent has no data; "
+                       << "treating read as zeros" << dendl;
+      r = 0;
+    }
+  }
   if (r < 0) {
     lderr(m_cct) << "failed to read from source object: " << cpp_strerror(r)
                  << dendl;
@@ -556,12 +565,13 @@ void ObjectCopyRequest<I>::compute_read_ops() {
       }
       m_src_image_ctx->prune_parent_extents(parent_extents, m_image_area,
                                             raw_overlap, false);
+      auto& read_op = m_read_ops[write_read_snap_ids];
+      read_op.allow_enoent = read_op.image_interval.empty();
       for (auto [image_offset, image_length] : parent_extents) {
         ldout(m_cct, 20) << "parent read op: "
                          << "snap_ids=" << write_read_snap_ids << " "
                          << image_offset << "~" << image_length << dendl;
-        m_read_ops[write_read_snap_ids].image_interval.union_insert(
-          image_offset, image_length);
+        read_op.image_interval.union_insert(image_offset, image_length);
       }
     }
   }

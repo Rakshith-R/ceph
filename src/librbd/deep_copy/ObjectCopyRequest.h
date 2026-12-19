@@ -91,6 +91,7 @@ private:
     interval_set<uint64_t> image_interval;
     io::Extents image_extent_map;
     bufferlist out_bl;
+    bool allow_enoent = false;
   };
 
   typedef std::pair<librados::snap_t, librados::snap_t> WriteReadSnapIds;
