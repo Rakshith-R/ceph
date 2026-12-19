@@ -85,13 +85,29 @@ void TrashMoveRequest<I>::get_mirror_info() {
     TrashMoveRequest<I>, &TrashMoveRequest<I>::handle_get_mirror_info>(this);
   auto req = librbd::mirror::GetInfoRequest<I>::create(
     m_io_ctx, m_op_work_queue, m_image_id, &m_mirror_image, &m_promotion_state,
-    &m_primary_mirror_uuid, ctx);
+    &m_primary_mirror_uuid, &m_image_header_missing, ctx);
   req->send();
 }
 
 template <typename I>
 void TrashMoveRequest<I>::handle_get_mirror_info(int r) {
   dout(10) << "r=" << r << dendl;
+
+  if (m_image_header_missing &&
+      (m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_CREATING ||
+       m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_DISABLING ||
+       m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_ENABLED)) {
+    dout(5) << "image " << m_global_image_id
+            << " header is missing, removing orphaned mirror image record"
+            << dendl;
+    if (m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_DISABLING) {
+      remove_mirror_image();
+    } else {
+      m_stale_image = true;
+      disable_mirror_image();
+    }
+    return;
+  }
 
   if (r == -ENOENT) {
     dout(5) << "image " << m_global_image_id << " is not mirrored" << dendl;
@@ -153,6 +169,11 @@ void TrashMoveRequest<I>::handle_disable_mirror_image(int r) {
     derr << "cannot disable mirroring for image " << m_global_image_id
          << ": " << cpp_strerror(r) << dendl;
     finish(r);
+    return;
+  }
+
+  if (m_stale_image) {
+    remove_mirror_image();
     return;
   }
 

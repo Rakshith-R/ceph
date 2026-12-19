@@ -38,6 +38,25 @@ GetInfoRequest<I>::GetInfoRequest(librados::IoCtx& io_ctx,
 }
 
 template <typename I>
+GetInfoRequest<I>::GetInfoRequest(librados::IoCtx& io_ctx,
+                                  asio::ContextWQ *op_work_queue,
+                                  const std::string &image_id,
+                                  cls::rbd::MirrorImage *mirror_image,
+                                  PromotionState *promotion_state,
+                                  std::string* primary_mirror_uuid,
+                                  bool* image_header_missing,
+                                  Context *on_finish)
+  : m_io_ctx(io_ctx), m_op_work_queue(op_work_queue), m_image_id(image_id),
+    m_mirror_image(mirror_image), m_promotion_state(promotion_state),
+    m_primary_mirror_uuid(primary_mirror_uuid),
+    m_image_header_missing(image_header_missing), m_on_finish(on_finish),
+    m_cct(reinterpret_cast<CephContext *>(io_ctx.cct())) {
+  if (m_image_header_missing != nullptr) {
+    *m_image_header_missing = false;
+  }
+}
+
+template <typename I>
 GetInfoRequest<I>::GetInfoRequest(I &image_ctx,
                                   cls::rbd::MirrorImage *mirror_image,
                                   PromotionState *promotion_state,
@@ -91,6 +110,17 @@ void GetInfoRequest<I>::handle_get_mirror_image(int r) {
     return;
   }
 
+  if (m_image_header_missing != nullptr && m_image_ctx == nullptr &&
+      m_mirror_image->state != cls::rbd::MIRROR_IMAGE_STATE_DISABLED) {
+    check_image_header();
+    return;
+  }
+
+  get_image_info();
+}
+
+template <typename I>
+void GetInfoRequest<I>::get_image_info() {
   if (m_mirror_image->mode == cls::rbd::MIRROR_IMAGE_MODE_JOURNAL) {
     get_journal_tag_owner();
   } else if (m_mirror_image->mode == cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT) {
@@ -100,6 +130,38 @@ void GetInfoRequest<I>::handle_get_mirror_image(int r) {
                      << dendl;
     finish(-EOPNOTSUPP);
   }
+}
+
+template <typename I>
+void GetInfoRequest<I>::check_image_header() {
+  ldout(m_cct, 20) << dendl;
+
+  librados::ObjectReadOperation op;
+  op.stat(nullptr, nullptr, nullptr);
+
+  auto comp = create_rados_callback<
+    GetInfoRequest<I>, &GetInfoRequest<I>::handle_check_image_header>(this);
+  m_out_bl.clear();
+  int r = m_io_ctx.aio_operate(util::header_name(m_image_id), comp, &op,
+                               &m_out_bl);
+  ceph_assert(r == 0);
+  comp->release();
+}
+
+template <typename I>
+void GetInfoRequest<I>::handle_check_image_header(int r) {
+  ldout(m_cct, 20) << "r=" << r << dendl;
+
+  if (r == -ENOENT) {
+    *m_image_header_missing = true;
+  } else if (r < 0) {
+    // Do not turn an indeterminate probe into permission to delete.
+    lderr(m_cct) << "failed to stat image header: " << cpp_strerror(r)
+                 << dendl;
+  }
+
+  // Preserve the original GetInfoRequest result and promotion-state behavior.
+  get_image_info();
 }
 
 template <typename I>

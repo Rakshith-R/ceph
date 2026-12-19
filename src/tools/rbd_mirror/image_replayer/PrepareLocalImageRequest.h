@@ -89,6 +89,7 @@ private:
   cls::rbd::MirrorImage m_mirror_image;
   librbd::mirror::PromotionState m_promotion_state;
   std::string m_primary_mirror_uuid;
+  bool m_image_header_missing = false;
 
   void get_local_image_id();
   void handle_get_local_image_id(int r);

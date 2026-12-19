@@ -102,6 +102,7 @@ struct GetInfoRequest<librbd::MockTestImageCtx> {
   cls::rbd::MirrorImage *mirror_image;
   PromotionState *promotion_state;
   std::string *primary_mirror_uuid;
+  bool *image_header_missing = nullptr;
   Context *on_finish = nullptr;
 
   static GetInfoRequest* create(librados::IoCtx& io_ctx,
@@ -110,11 +111,13 @@ struct GetInfoRequest<librbd::MockTestImageCtx> {
                                 cls::rbd::MirrorImage *mirror_image,
                                 PromotionState *promotion_state,
                                 std::string* primary_mirror_uuid,
+                                bool* image_header_missing,
                                 Context *on_finish) {
     ceph_assert(s_instance != nullptr);
     s_instance->mirror_image = mirror_image;
     s_instance->promotion_state = promotion_state;
     s_instance->primary_mirror_uuid = primary_mirror_uuid;
+    s_instance->image_header_missing = image_header_missing;
     s_instance->on_finish = on_finish;
     return s_instance;
   }
@@ -246,14 +249,20 @@ public:
       MockGetMirrorInfoRequest &mock_get_mirror_info_request,
       const cls::rbd::MirrorImage &mirror_image,
       librbd::mirror::PromotionState promotion_state,
-      const std::string& primary_mirror_uuid, int r) {
+      const std::string& primary_mirror_uuid, int r,
+      bool image_header_missing = false) {
     EXPECT_CALL(mock_get_mirror_info_request, send())
       .WillOnce(Invoke([this, &mock_get_mirror_info_request, mirror_image,
-                        promotion_state, primary_mirror_uuid, r]() {
+                        promotion_state, primary_mirror_uuid, r,
+                        image_header_missing]() {
           *mock_get_mirror_info_request.mirror_image = mirror_image;
           *mock_get_mirror_info_request.promotion_state = promotion_state;
           *mock_get_mirror_info_request.primary_mirror_uuid =
             primary_mirror_uuid;
+          if (mock_get_mirror_info_request.image_header_missing != nullptr) {
+            *mock_get_mirror_info_request.image_header_missing =
+              image_header_missing;
+          }
           m_threads->work_queue->queue(
             mock_get_mirror_info_request.on_finish, r);
         }));
@@ -890,6 +899,59 @@ TEST_F(TestMockImageDeleterTrashMoveRequest, DelayedDelation) {
   C_SaferCond ctx;
   auto req = MockTrashMoveRequest::create(m_local_io_ctx, "global image id",
                                           true,
+                                          m_local_image_ctx->op_work_queue,
+                                          &ctx);
+  req->send();
+  ASSERT_EQ(0, ctx.wait());
+}
+
+TEST_F(TestMockImageDeleterTrashMoveRequest, StaleEnabledMissingHeader) {
+  InSequence seq;
+  expect_mirror_image_get_image_id("image id", 0);
+
+  MockGetMirrorInfoRequest mock_get_mirror_info_request;
+  expect_get_mirror_info(mock_get_mirror_info_request,
+                         {cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT,
+                          "global image id",
+                          cls::rbd::MIRROR_IMAGE_STATE_ENABLED},
+                         librbd::mirror::PROMOTION_STATE_NON_PRIMARY,
+                         "", -ENOENT, true);
+
+  expect_mirror_image_set("image id",
+                          {cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT,
+                           "global image id",
+                           cls::rbd::MIRROR_IMAGE_STATE_DISABLING}, 0);
+
+  MockImageRemoveRequest mock_image_remove_request;
+  expect_mirror_image_remove_request(mock_image_remove_request, 0);
+
+  C_SaferCond ctx;
+  auto req = MockTrashMoveRequest::create(m_local_io_ctx, "global image id",
+                                          false,
+                                          m_local_image_ctx->op_work_queue,
+                                          &ctx);
+  req->send();
+  ASSERT_EQ(0, ctx.wait());
+}
+
+TEST_F(TestMockImageDeleterTrashMoveRequest, StaleDisablingMissingHeader) {
+  InSequence seq;
+  expect_mirror_image_get_image_id("image id", 0);
+
+  MockGetMirrorInfoRequest mock_get_mirror_info_request;
+  expect_get_mirror_info(mock_get_mirror_info_request,
+                         {cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT,
+                          "global image id",
+                          cls::rbd::MIRROR_IMAGE_STATE_DISABLING},
+                         librbd::mirror::PROMOTION_STATE_NON_PRIMARY,
+                         "", -ENOENT, true);
+
+  MockImageRemoveRequest mock_image_remove_request;
+  expect_mirror_image_remove_request(mock_image_remove_request, 0);
+
+  C_SaferCond ctx;
+  auto req = MockTrashMoveRequest::create(m_local_io_ctx, "global image id",
+                                          false,
                                           m_local_image_ctx->op_work_queue,
                                           &ctx);
   req->send();

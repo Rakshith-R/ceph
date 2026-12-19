@@ -110,13 +110,23 @@ void PrepareLocalImageRequest<I>::get_mirror_info() {
     &PrepareLocalImageRequest<I>::handle_get_mirror_info>(this);
   auto req = librbd::mirror::GetInfoRequest<I>::create(
     m_io_ctx, m_work_queue, m_local_image_id, &m_mirror_image,
-    &m_promotion_state, &m_primary_mirror_uuid, ctx);
+    &m_promotion_state, &m_primary_mirror_uuid, &m_image_header_missing, ctx);
   req->send();
 }
 
 template <typename I>
 void PrepareLocalImageRequest<I>::handle_get_mirror_info(int r) {
   dout(10) << ": r=" << r << dendl;
+
+  if (m_image_header_missing &&
+      (m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_CREATING ||
+       m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_DISABLING ||
+       m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_ENABLED)) {
+    dout(5) << "local image header is missing for mirror image state "
+            << m_mirror_image.state << ", issuing a removal" << dendl;
+    move_to_trash();
+    return;
+  }
 
   if (r < 0) {
     derr << "failed to retrieve local mirror image info: " << cpp_strerror(r)
@@ -179,6 +189,13 @@ template <typename I>
 void PrepareLocalImageRequest<I>::handle_move_to_trash(int r) {
   dout(10) << ": r=" << r << dendl;
 
+  if (r < 0 && r != -ENOENT) {
+    derr << "failed to remove stale local image: " << cpp_strerror(r) << dendl;
+    finish(r);
+    return;
+  }
+
+  // The stale record is gone (or was already gone); let Bootstrap create.
   finish(-ENOENT);
 }
 

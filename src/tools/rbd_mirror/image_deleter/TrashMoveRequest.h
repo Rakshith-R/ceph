@@ -98,6 +98,8 @@ private:
   ImageCtxT *m_image_ctx = nullptr;;
   int m_ret_val = 0;
   bool m_moved_to_trash = false;
+  bool m_image_header_missing = false;
+  bool m_stale_image = false;
 
   void get_mirror_image_id();
   void handle_get_mirror_image_id(int r);
