@@ -147,20 +147,20 @@ TEST_F(TestMockMirrorSnapshotUtils, RollbackInterveningUserSnapshot) {
   cls::rbd::MirrorSnapshotNamespace nns{
     cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY, {}, "mirror_uuid", 123};
   nns.complete = true;
-  snap_create(mock_image_ctx, nns, "NPS1", 1024, {});
+  auto copied_snap_id = snap_create(mock_image_ctx, nns, "NPS1", 1024, {});
 
-  // user snapshots copied before the next non-primary marker don't affect
-  // the previous complete state held by the incomplete marker
+  // an intervening user snapshot breaks direct adjacency, so fall back to
+  // the complete marker even though the geometry is unchanged
   snap_create(mock_image_ctx, cls::rbd::UserSnapshotNamespace{}, "user1",
               1024, {});
 
   nns.complete = false;
-  auto incomplete_snap_id = snap_create(mock_image_ctx, nns, "NPS2", 1024, {});
+  snap_create(mock_image_ctx, nns, "NPS2", 1024, {});
 
   uint64_t rollback_snap_id;
   ASSERT_TRUE(util::can_create_primary_snapshot(&mock_image_ctx, false, true,
                                                 nullptr, &rollback_snap_id));
-  ASSERT_EQ(rollback_snap_id, incomplete_snap_id);
+  ASSERT_EQ(rollback_snap_id, copied_snap_id);
 }
 
 TEST_F(TestMockMirrorSnapshotUtils, RollbackGeometryMismatch) {
