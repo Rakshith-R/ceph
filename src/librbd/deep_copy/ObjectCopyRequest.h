@@ -141,7 +141,7 @@ private:
 
   Context *start_lock_op(ceph::shared_mutex &owner_lock, int* r);
 
-  void compute_read_ops();
+  int compute_read_ops();
   void merge_write_ops();
   void compute_zero_ops();
 
