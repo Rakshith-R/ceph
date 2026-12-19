@@ -145,8 +145,17 @@ bool can_create_primary_snapshot(I *image_ctx, bool demoted, bool force,
         // to HEAD after the marker was created, not the marker's contents.
         // Rolling back to it is only safe when its geometry matches the
         // previous complete marker and there is no older incomplete marker
-        // in between.
+        // in between. User snapshots in between don't affect the contents.
         auto prev_it = std::next(incomplete_it);
+        for (; prev_it != image_ctx->snap_info.rend(); ++prev_it) {
+          if (prev_it->first == complete_snap_id) {
+            break;
+          }
+          if (std::get_if<cls::rbd::MirrorSnapshotNamespace>(
+                &prev_it->second.snap_namespace) != nullptr) {
+            break;
+          }
+        }
         if (prev_it != image_ctx->snap_info.rend() &&
             prev_it->first == complete_snap_id &&
             same_geometry(incomplete_it->second, complete_size,

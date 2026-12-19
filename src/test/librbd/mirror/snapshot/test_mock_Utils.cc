@@ -136,6 +136,33 @@ TEST_F(TestMockMirrorSnapshotUtils, CanCreatePrimarySnapshot) {
                                                 nullptr, nullptr));
 }
 
+TEST_F(TestMockMirrorSnapshotUtils, RollbackInterveningUserSnapshot) {
+  REQUIRE_FORMAT_V2();
+
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+
+  cls::rbd::MirrorSnapshotNamespace nns{
+    cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY, {}, "mirror_uuid", 123};
+  nns.complete = true;
+  snap_create(mock_image_ctx, nns, "NPS1", 1024, {});
+
+  // user snapshots copied before the next non-primary marker don't affect
+  // the previous complete state held by the incomplete marker
+  snap_create(mock_image_ctx, cls::rbd::UserSnapshotNamespace{}, "user1",
+              1024, {});
+
+  nns.complete = false;
+  auto incomplete_snap_id = snap_create(mock_image_ctx, nns, "NPS2", 1024, {});
+
+  uint64_t rollback_snap_id;
+  ASSERT_TRUE(util::can_create_primary_snapshot(&mock_image_ctx, false, true,
+                                                nullptr, &rollback_snap_id));
+  ASSERT_EQ(rollback_snap_id, incomplete_snap_id);
+}
+
 TEST_F(TestMockMirrorSnapshotUtils, RollbackGeometryMismatch) {
   REQUIRE_FORMAT_V2();
 
