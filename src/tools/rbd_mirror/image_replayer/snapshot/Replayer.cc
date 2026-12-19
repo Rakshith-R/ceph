@@ -1156,9 +1156,14 @@ void Replayer<I>::copy_image() {
   auto req = librbd::deep_copy::ImageCopyRequest<I>::create(
     m_state_builder->remote_image_ctx,  m_state_builder->local_image_ctx,
     m_remote_snap_id_start, m_remote_snap_id_end, m_local_snap_id_start, false,
+    // last_copied_object_number persists a completed object count,
+    // while ImageCopyRequest expects the last completed zero-based
+    // object index, so convert count to index (count - 1). Note that
+    // checkpoints written by older versions may have advanced past an
+    // object skipped by this off-by-one and cannot be repaired here
     (m_local_mirror_snap_ns.last_copied_object_number > 0 ?
       librbd::deep_copy::ObjectNumber{
-        m_local_mirror_snap_ns.last_copied_object_number} :
+        m_local_mirror_snap_ns.last_copied_object_number - 1} :
       librbd::deep_copy::ObjectNumber{}),
     m_local_mirror_snap_ns.snap_seqs, m_deep_copy_handler, ctx);
   req->send();
