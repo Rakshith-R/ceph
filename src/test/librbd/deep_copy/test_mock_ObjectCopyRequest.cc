@@ -1158,9 +1158,11 @@ TEST_F(TestMockDeepCopyObjectCopyRequest, FlattenParentReadENOENT) {
     .Times(::testing::AnyNumber());
   EXPECT_CALL(mock_dst_io_ctx, remove(_, _))
     .Times(::testing::AnyNumber());
+  EXPECT_CALL(mock_dst_image_ctx, get_parent_overlap(m_dst_snap_ids[0], _))
+    .WillOnce(DoAll(::testing::SetArgPointee<1>(0), Return(0)));
 
   request->send();
-  ASSERT_EQ(0, ctx.wait());
+  ASSERT_EQ(-ENOENT, ctx.wait());
 }
 
 } // namespace deep_copy
