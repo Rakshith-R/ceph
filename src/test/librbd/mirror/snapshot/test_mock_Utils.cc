@@ -49,10 +49,12 @@ public:
 
   uint64_t snap_create(MockTestImageCtx &mock_image_ctx,
                        const cls::rbd::SnapshotNamespace &ns,
-                       const std::string& snap_name) {
+                       const std::string& snap_name,
+                       uint64_t size = 0,
+                       const ParentImageInfo& parent = {}) {
     EXPECT_TRUE(mock_image_ctx.snap_info.insert(
                   {++m_snap_seq,
-                   SnapInfo{snap_name, ns, 0, {}, 0, 0, {}}}).second);
+                   SnapInfo{snap_name, ns, size, parent, 0, 0, {}}}).second);
     return m_snap_seq;
   }
 };
@@ -95,16 +97,17 @@ TEST_F(TestMockMirrorSnapshotUtils, CanCreatePrimarySnapshot) {
   ASSERT_EQ(rollback_snap_id, CEPH_NOSNAP);
 
   nns.complete = false;
-  snap_create(mock_image_ctx, nns, "NPS2");
+  auto incomplete_snap_id = snap_create(mock_image_ctx, nns, "NPS2");
 
   // previous non-primary snapshot is not copied yet
   ASSERT_FALSE(util::can_create_primary_snapshot(&mock_image_ctx, false, true,
                                                  nullptr, nullptr));
 
-  // can rollback
+  // the incomplete marker holds the previous complete state and has the
+  // same geometry, so roll back to it instead of one sync too far
   ASSERT_TRUE(util::can_create_primary_snapshot(&mock_image_ctx, false, true,
                                                 nullptr, &rollback_snap_id));
-  ASSERT_EQ(rollback_snap_id, copied_snap_id);
+  ASSERT_EQ(rollback_snap_id, incomplete_snap_id);
 
   nns.state = cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY_DEMOTED;
   snap_create(mock_image_ctx, nns, "NPS3");
@@ -131,6 +134,55 @@ TEST_F(TestMockMirrorSnapshotUtils, CanCreatePrimarySnapshot) {
   // previous snapshot is not demoted primary
   ASSERT_TRUE(util::can_create_primary_snapshot(&mock_image_ctx, false, false,
                                                 nullptr, nullptr));
+}
+
+TEST_F(TestMockMirrorSnapshotUtils, RollbackGeometryMismatch) {
+  REQUIRE_FORMAT_V2();
+
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+
+  cls::rbd::MirrorSnapshotNamespace nns{
+    cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY, {}, "mirror_uuid", 123};
+  nns.complete = true;
+  auto copied_snap_id = snap_create(mock_image_ctx, nns, "NPS1", 1024, {});
+
+  // interrupted sync changed the image geometry, so the incomplete marker
+  // is not a safe rollback target
+  nns.complete = false;
+  snap_create(mock_image_ctx, nns, "NPS2", 2048, {});
+
+  uint64_t rollback_snap_id;
+  ASSERT_TRUE(util::can_create_primary_snapshot(&mock_image_ctx, false, true,
+                                                nullptr, &rollback_snap_id));
+  ASSERT_EQ(rollback_snap_id, copied_snap_id);
+}
+
+TEST_F(TestMockMirrorSnapshotUtils, RollbackMultipleIncomplete) {
+  REQUIRE_FORMAT_V2();
+
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+
+  cls::rbd::MirrorSnapshotNamespace nns{
+    cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY, {}, "mirror_uuid", 123};
+  nns.complete = true;
+  auto copied_snap_id = snap_create(mock_image_ctx, nns, "NPS1");
+
+  nns.complete = false;
+  snap_create(mock_image_ctx, nns, "NPS2");
+  snap_create(mock_image_ctx, nns, "NPS3");
+
+  // the newest incomplete marker may hold partial data from the older
+  // incomplete sync, so fall back to the complete marker
+  uint64_t rollback_snap_id;
+  ASSERT_TRUE(util::can_create_primary_snapshot(&mock_image_ctx, false, true,
+                                                nullptr, &rollback_snap_id));
+  ASSERT_EQ(rollback_snap_id, copied_snap_id);
 }
 
 TEST_F(TestMockMirrorSnapshotUtils, CanCreateNonPrimarySnapshot) {

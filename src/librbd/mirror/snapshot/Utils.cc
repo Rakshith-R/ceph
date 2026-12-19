@@ -7,6 +7,7 @@
 #include "librbd/ImageCtx.h"
 #include "librbd/mirror/snapshot/Utils.h"
 
+#include <iterator>
 #include <shared_mutex> // for std::shared_lock
 
 #define dout_subsys ceph_subsys_rbd
@@ -27,7 +28,8 @@ const std::string IMAGE_STATE_OBJECT_PREFIX = "rbd_mirror_snapshot.";
 bool get_rollback_snap_id(
     std::map<librados::snap_t, SnapInfo>::reverse_iterator it,
     std::map<librados::snap_t, SnapInfo>::reverse_iterator end,
-    uint64_t *rollback_snap_id) {
+    uint64_t *rollback_snap_id, uint64_t *rollback_size,
+    ParentImageInfo *rollback_parent) {
 
   for (; it != end; it++) {
     auto mirror_ns = std::get_if<cls::rbd::MirrorSnapshotNamespace>(
@@ -45,10 +47,23 @@ bool get_rollback_snap_id(
 
   if (it != end) {
     *rollback_snap_id = it->first;
+    if (rollback_size != nullptr) {
+      *rollback_size = it->second.size;
+    }
+    if (rollback_parent != nullptr) {
+      *rollback_parent = it->second.parent;
+    }
     return true;
   }
 
   return false;
+}
+
+bool same_geometry(const SnapInfo& lhs, uint64_t rhs_size,
+                   const ParentImageInfo& rhs_parent) {
+  return lhs.size == rhs_size &&
+         lhs.parent.spec == rhs_parent.spec &&
+         lhs.parent.overlap == rhs_parent.overlap;
 }
 
 } // anonymous namespace
@@ -113,10 +128,32 @@ bool can_create_primary_snapshot(I *image_ctx, bool demoted, bool force,
                      << dendl;
           return false;
         }
+        auto incomplete_it = it;
+        uint64_t complete_snap_id = CEPH_NOSNAP;
+        uint64_t complete_size = 0;
+        ParentImageInfo complete_parent;
         if (!get_rollback_snap_id(++it, image_ctx->snap_info.rend(),
-                                  rollback_snap_id)) {
+                                  &complete_snap_id, &complete_size,
+                                  &complete_parent)) {
           lderr(cct) << "cannot rollback" << dendl;
           return false;
+        }
+
+        // The incomplete marker is an immutable snapshot created after SetHead
+        // but before any data objects were copied, so its contents are the
+        // previous complete state. last_copied_object_number tracks writes
+        // to HEAD after the marker was created, not the marker's contents.
+        // Rolling back to it is only safe when its geometry matches the
+        // previous complete marker and there is no older incomplete marker
+        // in between.
+        auto prev_it = std::next(incomplete_it);
+        if (prev_it != image_ctx->snap_info.rend() &&
+            prev_it->first == complete_snap_id &&
+            same_geometry(incomplete_it->second, complete_size,
+                          complete_parent)) {
+          *rollback_snap_id = incomplete_it->first;
+        } else {
+          *rollback_snap_id = complete_snap_id;
         }
         ldout(cct, 20) << "rollback_snap_id=" << *rollback_snap_id << dendl;
       }
