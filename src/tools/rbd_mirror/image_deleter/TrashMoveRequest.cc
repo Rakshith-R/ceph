@@ -100,10 +100,10 @@ void TrashMoveRequest<I>::handle_get_mirror_info(int r) {
     dout(5) << "image " << m_global_image_id
             << " header is missing, removing orphaned mirror image record"
             << dendl;
+    m_stale_image = true;
     if (m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_DISABLING) {
-      remove_mirror_image();
+      get_image_name();
     } else {
-      m_stale_image = true;
       disable_mirror_image();
     }
     return;
@@ -173,7 +173,7 @@ void TrashMoveRequest<I>::handle_disable_mirror_image(int r) {
   }
 
   if (m_stale_image) {
-    remove_mirror_image();
+    get_image_name();
     return;
   }
 
@@ -338,6 +338,105 @@ void TrashMoveRequest<I>::handle_trash_move(int r) {
   }
 
   m_moved_to_trash = true;
+  remove_mirror_image();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::get_image_name() {
+  dout(10) << dendl;
+
+  librados::ObjectReadOperation op;
+  librbd::cls_client::dir_get_name_start(&op, m_image_id);
+
+  auto aio_comp = create_rados_callback<
+    TrashMoveRequest<I>,
+    &TrashMoveRequest<I>::handle_get_image_name>(this);
+  m_out_bl.clear();
+  int r = m_io_ctx.aio_operate(RBD_DIRECTORY, aio_comp, &op, &m_out_bl);
+  ceph_assert(r == 0);
+  aio_comp->release();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::handle_get_image_name(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r == 0) {
+    auto bl_it = m_out_bl.cbegin();
+    r = librbd::cls_client::dir_get_name_finish(&bl_it, m_image_name);
+  }
+
+  if (r == -ENOENT) {
+    // the image has no directory entry, nothing else to clean up
+    remove_mirror_image();
+    return;
+  } else if (r < 0) {
+    derr << "failed to retrieve image name for image id " << m_image_id
+         << ": " << cpp_strerror(r) << dendl;
+    finish(r);
+    return;
+  }
+
+  remove_id_object();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::remove_id_object() {
+  dout(10) << dendl;
+
+  auto aio_comp = create_rados_callback<
+    TrashMoveRequest<I>,
+    &TrashMoveRequest<I>::handle_remove_id_object>(this);
+  int r = m_io_ctx.aio_remove(librbd::util::id_obj_name(m_image_name),
+                              aio_comp);
+  ceph_assert(r == 0);
+  aio_comp->release();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::handle_remove_id_object(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r < 0 && r != -ENOENT) {
+    derr << "failed to remove id object for image " << m_image_name << ": "
+         << cpp_strerror(r) << dendl;
+    finish(r);
+    return;
+  }
+
+  dir_remove_image();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::dir_remove_image() {
+  dout(10) << dendl;
+
+  librados::ObjectWriteOperation op;
+  librbd::cls_client::dir_remove_image(&op, m_image_name, m_image_id);
+
+  auto aio_comp = create_rados_callback<
+    TrashMoveRequest<I>,
+    &TrashMoveRequest<I>::handle_dir_remove_image>(this);
+  int r = m_io_ctx.aio_operate(RBD_DIRECTORY, aio_comp, &op);
+  ceph_assert(r == 0);
+  aio_comp->release();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::handle_dir_remove_image(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r == -ESTALE) {
+    // the directory entry now belongs to a different image
+    dout(5) << "directory entry for image " << m_image_name
+            << " no longer references image id " << m_image_id << dendl;
+  } else if (r < 0 && r != -ENOENT) {
+    derr << "failed to remove directory entry for image " << m_image_name
+         << ": " << cpp_strerror(r) << dendl;
+    finish(r);
+    return;
+  }
+
   remove_mirror_image();
 }
 
