@@ -127,7 +127,15 @@ void ObjectCopyRequest<I>::handle_list_snaps(int r) {
   ldout(m_cct, 20) << "snapshot_delta=" << m_snapshot_delta << dendl;
 
   compute_dst_object_may_exist();
-  compute_read_ops();
+  int r2 = compute_read_ops();
+  if (r2 < 0) {
+    // -ENOENT would be treated as a missing object by the caller
+    if (r2 == -ENOENT) {
+      r2 = -ESTALE;
+    }
+    finish(r2);
+    return;
+  }
 
   send_read();
 }
@@ -466,7 +474,7 @@ Context *ObjectCopyRequest<I>::start_lock_op(ceph::shared_mutex &owner_lock,
 }
 
 template <typename I>
-void ObjectCopyRequest<I>::compute_read_ops() {
+int ObjectCopyRequest<I>::compute_read_ops() {
   ldout(m_cct, 20) << dendl;
 
   m_src_image_ctx->image_lock.lock_shared();
@@ -548,6 +556,9 @@ void ObjectCopyRequest<I>::compute_read_ops() {
     if (r < 0) {
       ldout(m_cct, 5) << "failed getting parent overlap for snap_id: "
                       << src_snap_seq << ": " << cpp_strerror(r) << dendl;
+      if (flatten) {
+        return r;
+      }
     } else if (raw_overlap > 0) {
       ldout(m_cct, 20) << "raw_overlap=" << raw_overlap << dendl;
       io::Extents parent_extents;
@@ -566,9 +577,89 @@ void ObjectCopyRequest<I>::compute_read_ops() {
     }
   }
 
+  if (flatten && m_src_snap_id_start == 0 &&
+      (m_flags & OBJECT_COPY_REQUEST_FLAG_EXISTS_CLEAN) == 0) {
+    // Parent overlap can shrink between snapshots (clone shrink or source
+    // flatten). Re-read the dropped range at the snapshot where the overlap
+    // shrinks so child data is preserved and holes are zeroed on the
+    // flattened destination.
+    std::shared_lock image_locker(m_src_image_ctx->image_lock);
+    uint64_t prev_overlap = 0;
+    auto start_snap = m_snap_map.begin()->first;
+    int r = m_src_image_ctx->get_parent_overlap(start_snap, &prev_overlap);
+    if (r < 0) {
+      lderr(m_cct) << "failed getting parent overlap for snap_id: "
+                   << start_snap << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+
+    for (auto& [src_snap_seq, dst_snap_ids] : m_snap_map) {
+      if (src_snap_seq == start_snap) {
+        continue;
+      }
+
+      uint64_t snap_overlap = 0;
+      r = m_src_image_ctx->get_parent_overlap(src_snap_seq, &snap_overlap);
+      if (r < 0) {
+        lderr(m_cct) << "failed getting parent overlap for snap_id: "
+                     << src_snap_seq << ": " << cpp_strerror(r) << dendl;
+        return r;
+      }
+
+      if (prev_overlap > snap_overlap) {
+        auto dst_may_exist_it = m_dst_object_may_exist.find(
+          dst_snap_ids.front());
+        ceph_assert(dst_may_exist_it != m_dst_object_may_exist.end());
+        if (dst_may_exist_it->second) {
+          auto prev_extents = m_image_extents;
+          auto cur_extents = m_image_extents;
+          m_src_image_ctx->prune_parent_extents(prev_extents, m_image_area,
+                                                prev_overlap, true);
+          m_src_image_ctx->prune_parent_extents(cur_extents, m_image_area,
+                                                snap_overlap, true);
+
+          interval_set<uint64_t> drop_interval;
+          for (auto& [off, len] : prev_extents) {
+            drop_interval.insert(off, len);
+          }
+          interval_set<uint64_t> cur_interval;
+          for (auto& [off, len] : cur_extents) {
+            cur_interval.insert(off, len);
+          }
+          drop_interval.subtract(cur_interval);
+
+          // Reads past the snapshot size fail in clip_io. Zero the tail
+          // instead of reading it.
+          interval_set<uint64_t> size_interval;
+          uint64_t snap_size = m_src_image_ctx->get_image_size(src_snap_seq);
+          if (snap_size > 0) {
+            size_interval.insert(0, snap_size);
+          }
+          interval_set<uint64_t> bounded_drop_interval;
+          bounded_drop_interval.intersection_of(drop_interval, size_interval);
+          drop_interval.subtract(bounded_drop_interval);
+          for (auto& [off, len] : drop_interval) {
+            m_dst_zero_interval[src_snap_seq].union_insert(off, len);
+          }
+
+          WriteReadSnapIds write_read_snap_ids{src_snap_seq, src_snap_seq};
+          for (auto& [off, len] : bounded_drop_interval) {
+            ldout(m_cct, 20) << "dropped parent overlap read op: "
+                             << "snap_ids=" << write_read_snap_ids << " "
+                             << off << "~" << len << dendl;
+            m_read_ops[write_read_snap_ids].image_interval.union_insert(
+              off, len);
+          }
+        }
+      }
+      prev_overlap = snap_overlap;
+    }
+  }
+
   for (auto& [write_read_snap_ids, _] : m_read_ops) {
     m_read_snaps.push_back(write_read_snap_ids);
   }
+  return 0;
 }
 
 template <typename I>
