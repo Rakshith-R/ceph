@@ -134,7 +134,7 @@ private:
         if ((state == io::SPARSE_EXTENT_STATE_DNE) ||
             (state == io::SPARSE_EXTENT_STATE_ZEROED &&
              (key == io::INITIAL_WRITE_READ_SNAP_IDS ||
-              key.first == m_from_snap_id))) {
+              key.first == m_diff_context.from_snap_id))) {
           continue;
         }
 
