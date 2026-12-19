@@ -101,6 +101,7 @@ private:
   bool m_moved_to_trash = false;
   bool m_image_header_missing = false;
   bool m_stale_image = false;
+  bool m_cleanup_image_metadata = false;
 
   void get_mirror_image_id();
   void handle_get_mirror_image_id(int r);
@@ -122,6 +123,9 @@ private:
 
   void trash_move();
   void handle_trash_move(int r);
+
+  void recheck_image_header();
+  void handle_recheck_image_header(int r);
 
   void get_image_name();
   void handle_get_image_name(int r);

@@ -103,9 +103,15 @@ void TrashMoveRequest<I>::handle_get_mirror_info(int r) {
             << dendl;
     m_stale_image = true;
     if (m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_DISABLING) {
+      // deletion is already in progress, clean up the image metadata
       get_image_name();
-    } else {
+    } else if (m_mirror_image.state ==
+               cls::rbd::MIRROR_IMAGE_STATE_CREATING) {
+      // the image might still be getting created, leave its metadata alone
       disable_mirror_image();
+    } else {
+      // the image might have been recreated since it was looked up
+      recheck_image_header();
     }
     return;
   }
@@ -174,7 +180,11 @@ void TrashMoveRequest<I>::handle_disable_mirror_image(int r) {
   }
 
   if (m_stale_image) {
-    get_image_name();
+    if (m_cleanup_image_metadata) {
+      get_image_name();
+    } else {
+      remove_mirror_image();
+    }
     return;
   }
 
@@ -340,6 +350,43 @@ void TrashMoveRequest<I>::handle_trash_move(int r) {
 
   m_moved_to_trash = true;
   remove_mirror_image();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::recheck_image_header() {
+  dout(10) << dendl;
+
+  librados::ObjectReadOperation op;
+  op.stat(nullptr, nullptr, nullptr);
+
+  auto comp = create_rados_callback<
+    TrashMoveRequest<I>,
+    &TrashMoveRequest<I>::handle_recheck_image_header>(this);
+  m_out_bl.clear();
+  int r = m_io_ctx.aio_operate(librbd::util::header_name(m_image_id), comp, &op,
+                               &m_out_bl);
+  ceph_assert(r == 0);
+  comp->release();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::handle_recheck_image_header(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r == 0) {
+    dout(5) << "image " << m_global_image_id
+            << " header exists, aborting stale cleanup" << dendl;
+    finish(-EAGAIN);
+    return;
+  } else if (r != -ENOENT) {
+    derr << "failed to stat image header for image " << m_global_image_id
+         << ": " << cpp_strerror(r) << dendl;
+    finish(r);
+    return;
+  }
+
+  m_cleanup_image_metadata = true;
+  disable_mirror_image();
 }
 
 template <typename I>
