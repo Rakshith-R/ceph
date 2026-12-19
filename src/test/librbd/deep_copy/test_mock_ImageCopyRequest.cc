@@ -653,16 +653,26 @@ TEST_F(TestMockDeepCopyImageCopyRequest, ResumeFromObjectNumber) {
   request->send();
 
   ASSERT_EQ(m_snap_map, wait_for_snap_map(mock_object_copy_request));
+
+  // object 0 must not be requested; check now and complete it if it
+  // was so that a regression fails the test instead of hanging below
+  bool object_0_requested;
+  {
+    std::lock_guard locker{mock_object_copy_request.lock};
+    object_0_requested =
+      (mock_object_copy_request.object_contexts.count(0) != 0);
+  }
+  EXPECT_FALSE(object_0_requested);
+  if (object_0_requested) {
+    ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 0, nullptr, 0));
+  }
+
   ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 1, nullptr, 0));
   ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 2, nullptr, 0));
   ASSERT_EQ(0, ctx.wait());
 
   // both progress callbacks were observed
   ASSERT_EQ(4ULL, handler.m_next);
-
-  // object 0 was never requested
-  std::lock_guard locker{mock_object_copy_request.lock};
-  ASSERT_EQ(0u, (uint32_t)mock_object_copy_request.object_contexts.count(0));
 }
 
 TEST_F(TestMockDeepCopyImageCopyRequest, Cancel) {
