@@ -657,6 +657,9 @@ TEST_F(TestMockDeepCopyImageCopyRequest, ResumeFromObjectNumber) {
   ASSERT_TRUE(complete_object_copy(mock_object_copy_request, 2, nullptr, 0));
   ASSERT_EQ(0, ctx.wait());
 
+  // both progress callbacks were observed
+  ASSERT_EQ(4ULL, handler.m_next);
+
   // object 0 was never requested
   std::lock_guard locker{mock_object_copy_request.lock};
   ASSERT_EQ(0u, (uint32_t)mock_object_copy_request.object_contexts.count(0));
