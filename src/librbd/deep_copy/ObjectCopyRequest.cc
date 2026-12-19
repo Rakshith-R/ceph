@@ -323,8 +323,8 @@ void ObjectCopyRequest<I>::send_write_object() {
   auto& sparse_bufferlist = m_snapshot_sparse_bufferlist.begin()->second;
 
   m_src_image_ctx->image_lock.lock_shared();
-  bool hide_parent = (m_src_snap_id_start == 0 &&
-                      m_src_image_ctx->parent != nullptr);
+  // whiteouts must be preserved for both full and incremental copies
+  bool hide_parent = (m_src_image_ctx->parent != nullptr);
   m_src_image_ctx->image_lock.unlock_shared();
 
   // retrieve the destination snap context for the op
@@ -639,8 +639,8 @@ void ObjectCopyRequest<I>::compute_zero_ops() {
   ldout(m_cct, 20) << dendl;
 
   m_src_image_ctx->image_lock.lock_shared();
-  bool hide_parent = (m_src_snap_id_start == 0 &&
-                      m_src_image_ctx->parent != nullptr);
+  // whiteouts must be preserved for both full and incremental copies
+  bool hide_parent = (m_src_image_ctx->parent != nullptr);
   m_src_image_ctx->image_lock.unlock_shared();
 
   // ensure we have a zeroed interval for each snapshot
