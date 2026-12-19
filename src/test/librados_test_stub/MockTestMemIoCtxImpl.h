@@ -151,6 +151,12 @@ public:
     return TestMemIoCtxImpl::read(oid, len, off, bl, snap_id, objver);
   }
 
+  MOCK_METHOD3(stat, int(const std::string& oid, uint64_t *psize,
+                         time_t *pmtime));
+  int do_stat(const std::string& oid, uint64_t *psize, time_t *pmtime) {
+    return TestMemIoCtxImpl::stat(oid, psize, pmtime);
+  }
+
   MOCK_METHOD2(remove, int(const std::string& oid, const SnapContext &snapc));
   int do_remove(const std::string& oid, const SnapContext &snapc) {
     return TestMemIoCtxImpl::remove(oid, snapc);
@@ -229,6 +235,7 @@ public:
     ON_CALL(*this, list_watchers(_, _)).WillByDefault(Invoke(this, &MockTestMemIoCtxImpl::do_list_watchers));
     ON_CALL(*this, notify(_, _, _, _)).WillByDefault(Invoke(this, &MockTestMemIoCtxImpl::do_notify));
     ON_CALL(*this, read(_, _, _, _, _, _)).WillByDefault(Invoke(this, &MockTestMemIoCtxImpl::do_read));
+    ON_CALL(*this, stat(_, _, _)).WillByDefault(Invoke(this, &MockTestMemIoCtxImpl::do_stat));
     ON_CALL(*this, set_snap_read(_)).WillByDefault(Invoke(this, &MockTestMemIoCtxImpl::do_set_snap_read));
     ON_CALL(*this, sparse_read(_, _, _, _, _, _)).WillByDefault(Invoke(this, &MockTestMemIoCtxImpl::do_sparse_read));
     ON_CALL(*this, remove(_, _)).WillByDefault(Invoke(this, &MockTestMemIoCtxImpl::do_remove));

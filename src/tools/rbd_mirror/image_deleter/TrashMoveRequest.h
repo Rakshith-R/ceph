@@ -91,6 +91,7 @@ private:
 
   ceph::bufferlist m_out_bl;
   std::string m_image_id;
+  std::string m_image_name;
   cls::rbd::MirrorImage m_mirror_image;
   librbd::mirror::PromotionState m_promotion_state;
   std::string m_primary_mirror_uuid;
@@ -98,6 +99,9 @@ private:
   ImageCtxT *m_image_ctx = nullptr;;
   int m_ret_val = 0;
   bool m_moved_to_trash = false;
+  bool m_image_header_missing = false;
+  bool m_stale_image = false;
+  bool m_cleanup_image_metadata = false;
 
   void get_mirror_image_id();
   void handle_get_mirror_image_id(int r);
@@ -119,6 +123,18 @@ private:
 
   void trash_move();
   void handle_trash_move(int r);
+
+  void recheck_image_header();
+  void handle_recheck_image_header(int r);
+
+  void get_image_name();
+  void handle_get_image_name(int r);
+
+  void remove_id_object();
+  void handle_remove_id_object(int r);
+
+  void dir_remove_image();
+  void handle_dir_remove_image(int r);
 
   void remove_mirror_image();
   void handle_remove_mirror_image(int r);

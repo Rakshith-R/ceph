@@ -36,6 +36,18 @@ public:
     return new GetInfoRequest(io_ctx, op_work_queue, image_id, mirror_image,
                               promotion_state, primary_mirror_uuid, on_finish);
   }
+  static GetInfoRequest *create(librados::IoCtx &io_ctx,
+                                asio::ContextWQ *op_work_queue,
+                                const std::string &image_id,
+                                cls::rbd::MirrorImage *mirror_image,
+                                PromotionState *promotion_state,
+                                std::string* primary_mirror_uuid,
+                                bool* image_header_missing,
+                                Context *on_finish) {
+    return new GetInfoRequest(io_ctx, op_work_queue, image_id, mirror_image,
+                              promotion_state, primary_mirror_uuid,
+                              image_header_missing, on_finish);
+  }
   static GetInfoRequest *create(ImageCtxT &image_ctx,
                                 cls::rbd::MirrorImage *mirror_image,
                                 PromotionState *promotion_state,
@@ -50,6 +62,12 @@ public:
                  cls::rbd::MirrorImage *mirror_image,
                  PromotionState *promotion_state,
                  std::string* primary_mirror_uuid, Context *on_finish);
+  GetInfoRequest(librados::IoCtx& io_ctx, asio::ContextWQ *op_work_queue,
+                 const std::string &image_id,
+                 cls::rbd::MirrorImage *mirror_image,
+                 PromotionState *promotion_state,
+                 std::string* primary_mirror_uuid,
+                 bool* image_header_missing, Context *on_finish);
   GetInfoRequest(ImageCtxT &image_ctx, cls::rbd::MirrorImage *mirror_image,
                  PromotionState *promotion_state,
                  std::string* primary_mirror_uuid, Context *on_finish);
@@ -88,6 +106,7 @@ private:
   cls::rbd::MirrorImage *m_mirror_image;
   PromotionState *m_promotion_state;
   std::string* m_primary_mirror_uuid;
+  bool* m_image_header_missing = nullptr;
   Context *m_on_finish;
 
   CephContext *m_cct;
@@ -98,6 +117,10 @@ private:
 
   void get_mirror_image();
   void handle_get_mirror_image(int r);
+
+  void get_image_info();
+  void check_image_header();
+  void handle_check_image_header(int r);
 
   void get_journal_tag_owner();
   void handle_get_journal_tag_owner(int r);

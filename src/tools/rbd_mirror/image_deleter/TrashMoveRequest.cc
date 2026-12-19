@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include "tools/rbd_mirror/image_deleter/TrashMoveRequest.h"
+#include "include/err.h"
 #include "include/rbd_types.h"
 #include "cls/rbd/cls_rbd_client.h"
 #include "common/Clock.h" // for ceph_clock_now()
@@ -85,13 +86,35 @@ void TrashMoveRequest<I>::get_mirror_info() {
     TrashMoveRequest<I>, &TrashMoveRequest<I>::handle_get_mirror_info>(this);
   auto req = librbd::mirror::GetInfoRequest<I>::create(
     m_io_ctx, m_op_work_queue, m_image_id, &m_mirror_image, &m_promotion_state,
-    &m_primary_mirror_uuid, ctx);
+    &m_primary_mirror_uuid, &m_image_header_missing, ctx);
   req->send();
 }
 
 template <typename I>
 void TrashMoveRequest<I>::handle_get_mirror_info(int r) {
   dout(10) << "r=" << r << dendl;
+
+  if (m_image_header_missing &&
+      (m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_CREATING ||
+       m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_DISABLING ||
+       m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_ENABLED)) {
+    dout(5) << "image " << m_global_image_id
+            << " header is missing, removing orphaned mirror image record"
+            << dendl;
+    m_stale_image = true;
+    if (m_mirror_image.state == cls::rbd::MIRROR_IMAGE_STATE_DISABLING) {
+      // deletion is already in progress, clean up the image metadata
+      get_image_name();
+    } else if (m_mirror_image.state ==
+               cls::rbd::MIRROR_IMAGE_STATE_CREATING) {
+      // the image might still be getting created, leave its metadata alone
+      disable_mirror_image();
+    } else {
+      // the image might have been recreated since it was looked up
+      recheck_image_header();
+    }
+    return;
+  }
 
   if (r == -ENOENT) {
     dout(5) << "image " << m_global_image_id << " is not mirrored" << dendl;
@@ -153,6 +176,15 @@ void TrashMoveRequest<I>::handle_disable_mirror_image(int r) {
     derr << "cannot disable mirroring for image " << m_global_image_id
          << ": " << cpp_strerror(r) << dendl;
     finish(r);
+    return;
+  }
+
+  if (m_stale_image) {
+    if (m_cleanup_image_metadata) {
+      get_image_name();
+    } else {
+      remove_mirror_image();
+    }
     return;
   }
 
@@ -317,6 +349,155 @@ void TrashMoveRequest<I>::handle_trash_move(int r) {
   }
 
   m_moved_to_trash = true;
+  remove_mirror_image();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::recheck_image_header() {
+  dout(10) << dendl;
+
+  librados::ObjectReadOperation op;
+  op.stat(nullptr, nullptr, nullptr);
+
+  auto comp = create_rados_callback<
+    TrashMoveRequest<I>,
+    &TrashMoveRequest<I>::handle_recheck_image_header>(this);
+  m_out_bl.clear();
+  int r = m_io_ctx.aio_operate(librbd::util::header_name(m_image_id), comp, &op,
+                               &m_out_bl);
+  ceph_assert(r == 0);
+  comp->release();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::handle_recheck_image_header(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r == 0) {
+    dout(5) << "image " << m_global_image_id
+            << " header exists, aborting stale cleanup" << dendl;
+    finish(-EAGAIN);
+    return;
+  } else if (r != -ENOENT) {
+    derr << "failed to stat image header for image " << m_global_image_id
+         << ": " << cpp_strerror(r) << dendl;
+    finish(r);
+    return;
+  }
+
+  m_cleanup_image_metadata = true;
+  disable_mirror_image();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::get_image_name() {
+  dout(10) << dendl;
+
+  librados::ObjectReadOperation op;
+  librbd::cls_client::dir_get_name_start(&op, m_image_id);
+
+  auto aio_comp = create_rados_callback<
+    TrashMoveRequest<I>,
+    &TrashMoveRequest<I>::handle_get_image_name>(this);
+  m_out_bl.clear();
+  int r = m_io_ctx.aio_operate(RBD_DIRECTORY, aio_comp, &op, &m_out_bl);
+  ceph_assert(r == 0);
+  aio_comp->release();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::handle_get_image_name(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r == 0) {
+    auto bl_it = m_out_bl.cbegin();
+    r = librbd::cls_client::dir_get_name_finish(&bl_it, m_image_name);
+  }
+
+  if (r == -ENOENT) {
+    // the image has no directory entry, nothing else to clean up
+    remove_mirror_image();
+    return;
+  } else if (r < 0) {
+    derr << "failed to retrieve image name for image id " << m_image_id
+         << ": " << cpp_strerror(r) << dendl;
+    finish(r);
+    return;
+  }
+
+  remove_id_object();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::remove_id_object() {
+  dout(10) << dendl;
+
+  // the image name might have been recreated since it was looked up, so
+  // only remove the id object if it still belongs to the stale image
+  bufferlist bl;
+  encode(m_image_id, bl);
+
+  librados::ObjectWriteOperation op;
+  op.cmpext(0, bl, nullptr);
+  op.remove();
+
+  auto aio_comp = create_rados_callback<
+    TrashMoveRequest<I>,
+    &TrashMoveRequest<I>::handle_remove_id_object>(this);
+  int r = m_io_ctx.aio_operate(librbd::util::id_obj_name(m_image_name),
+                               aio_comp, &op);
+  ceph_assert(r == 0);
+  aio_comp->release();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::handle_remove_id_object(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r <= -MAX_ERRNO) {
+    // the id object no longer belongs to the stale image (or is gone)
+    dout(5) << "id object for image " << m_image_name
+            << " no longer references image id " << m_image_id << dendl;
+  } else if (r < 0 && r != -ENOENT) {
+    derr << "failed to remove id object for image " << m_image_name << ": "
+         << cpp_strerror(r) << dendl;
+    finish(r);
+    return;
+  }
+
+  dir_remove_image();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::dir_remove_image() {
+  dout(10) << dendl;
+
+  librados::ObjectWriteOperation op;
+  librbd::cls_client::dir_remove_image(&op, m_image_name, m_image_id);
+
+  auto aio_comp = create_rados_callback<
+    TrashMoveRequest<I>,
+    &TrashMoveRequest<I>::handle_dir_remove_image>(this);
+  int r = m_io_ctx.aio_operate(RBD_DIRECTORY, aio_comp, &op);
+  ceph_assert(r == 0);
+  aio_comp->release();
+}
+
+template <typename I>
+void TrashMoveRequest<I>::handle_dir_remove_image(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r == -ESTALE) {
+    // the directory entry now belongs to a different image
+    dout(5) << "directory entry for image " << m_image_name
+            << " no longer references image id " << m_image_id << dendl;
+  } else if (r < 0 && r != -ENOENT) {
+    derr << "failed to remove directory entry for image " << m_image_name
+         << ": " << cpp_strerror(r) << dendl;
+    finish(r);
+    return;
+  }
+
   remove_mirror_image();
 }
 
