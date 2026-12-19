@@ -1202,6 +1202,95 @@ TEST_F(TestMockDeepCopyObjectCopyRequest, FlattenShrunkOverlap) {
   ASSERT_TRUE(expected_bl.contents_equal(read_bl));
 }
 
+TEST_F(TestMockDeepCopyObjectCopyRequest, FlattenShrunkOverlapRead) {
+  uint64_t object_size = 1ULL << m_src_image_ctx->order;
+  uint64_t half_size = object_size / 2;
+  uint64_t data_size = half_size + object_size / 4;
+
+  // leave a hole at the end of the object so that the dropped overlap
+  // range contains both child data and a hole
+  bufferlist src_bl;
+  src_bl.append(std::string(data_size, 'C'));
+  ASSERT_EQ(static_cast<int>(data_size),
+            api::Io<>::write(*m_src_image_ctx, 0, data_size,
+                             std::move(src_bl), 0));
+  ASSERT_EQ(0, create_snap("snap1"));
+  ASSERT_EQ(0, create_snap("snap2"));
+  ASSERT_EQ(0, create_snap("snap3"));
+
+  librbd::MockTestImageCtx mock_src_image_ctx(*m_src_image_ctx);
+  mock_src_image_ctx.parent = &mock_src_image_ctx;
+  librbd::MockTestImageCtx mock_dst_image_ctx(*m_dst_image_ctx);
+
+  librbd::MockExclusiveLock mock_exclusive_lock;
+  prepare_exclusive_lock(mock_dst_image_ctx, mock_exclusive_lock);
+
+  librbd::MockObjectMap mock_object_map;
+  mock_dst_image_ctx.object_map = &mock_object_map;
+
+  expect_op_work_queue(mock_src_image_ctx);
+  expect_test_features(mock_dst_image_ctx);
+  expect_get_object_count(mock_dst_image_ctx);
+
+  // overlap drops from the full object at snap1 to half at snap2 while
+  // the image size stays unchanged
+  EXPECT_CALL(mock_src_image_ctx, get_image_size(_))
+    .WillRepeatedly(Return(object_size));
+  EXPECT_CALL(mock_src_image_ctx, get_parent_overlap(m_src_snap_ids[0], _))
+    .WillRepeatedly(DoAll(::testing::SetArgPointee<1>(object_size), Return(0)));
+  EXPECT_CALL(mock_src_image_ctx, get_parent_overlap(m_src_snap_ids[1], _))
+    .WillRepeatedly(DoAll(::testing::SetArgPointee<1>(half_size), Return(0)));
+  EXPECT_CALL(mock_src_image_ctx, get_parent_overlap(m_src_snap_ids[2], _))
+    .WillRepeatedly(DoAll(::testing::SetArgPointee<1>(half_size), Return(0)));
+  EXPECT_CALL(mock_src_image_ctx, prune_parent_extents(_, _, _, true))
+    .WillRepeatedly(Invoke(
+      [](io::Extents& extents, io::ImageArea, uint64_t raw_overlap, bool) {
+        io::util::prune_extents(extents, raw_overlap);
+        uint64_t bytes = 0;
+        for (auto [_, len] : extents) {
+          bytes += len;
+        }
+        return bytes;
+      }));
+
+  C_SaferCond ctx;
+  auto request = create_request(mock_src_image_ctx, mock_dst_image_ctx,
+                                0, m_src_snap_ids[2], 0,
+                                OBJECT_COPY_REQUEST_FLAG_FLATTEN, &ctx);
+
+  librados::MockTestMemIoCtxImpl &mock_dst_io_ctx(get_mock_io_ctx(
+    request->get_dst_io_ctx()));
+
+  InSequence seq;
+  expect_list_snaps(mock_src_image_ctx, 0);
+  expect_read(mock_src_image_ctx, m_src_snap_ids[2], 0, data_size, 0);
+  expect_read(mock_src_image_ctx, m_src_snap_ids[1], half_size,
+              object_size - half_size, 0);
+
+  expect_start_op(mock_exclusive_lock);
+  expect_update_object_map(mock_dst_image_ctx, mock_object_map,
+                           m_dst_snap_ids[0], OBJECT_EXISTS, 0);
+  expect_start_op(mock_exclusive_lock);
+  expect_update_object_map(mock_dst_image_ctx, mock_object_map,
+                           m_dst_snap_ids[1], OBJECT_EXISTS, 0);
+  expect_start_op(mock_exclusive_lock);
+  expect_update_object_map(mock_dst_image_ctx, mock_object_map,
+                           m_dst_snap_ids[2],
+                           is_fast_diff(mock_dst_image_ctx) ?
+                             OBJECT_EXISTS_CLEAN : OBJECT_EXISTS, 0);
+
+  expect_prepare_copyup(mock_dst_image_ctx);
+  expect_start_op(mock_exclusive_lock);
+  expect_write(mock_dst_io_ctx, 0, data_size, SnapContext{0, {}}, 0);
+  expect_start_op(mock_exclusive_lock);
+  expect_write(mock_dst_io_ctx, half_size, data_size - half_size,
+               SnapContext{m_dst_snap_ids[0], {m_dst_snap_ids[0]}}, 0);
+
+  request->send();
+  ASSERT_EQ(0, ctx.wait());
+  ASSERT_EQ(0, compare_objects());
+}
+
 TEST_F(TestMockDeepCopyObjectCopyRequest, FlattenParentOverlapError) {
   ASSERT_EQ(0, create_snap("snap1"));
 

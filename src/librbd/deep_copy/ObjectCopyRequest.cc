@@ -629,9 +629,18 @@ int ObjectCopyRequest<I>::compute_read_ops() {
           drop_interval.subtract(cur_interval);
 
           // Reads past the snapshot size fail in clip_io. Zero the tail
-          // instead of reading it.
+          // instead of reading it. get_image_size() returns a raw size
+          // (including the crypto header), while drop_interval is in
+          // m_image_area coordinates, so convert the size to the same
+          // image area first.
           interval_set<uint64_t> size_interval;
           uint64_t snap_size = m_src_image_ctx->get_image_size(src_snap_seq);
+          uint64_t data_offset = m_src_image_ctx->get_data_offset();
+          if (m_image_area == io::ImageArea::DATA) {
+            snap_size = snap_size > data_offset ? snap_size - data_offset : 0;
+          } else {
+            snap_size = std::min(snap_size, data_offset);
+          }
           if (snap_size > 0) {
             size_interval.insert(0, snap_size);
           }
